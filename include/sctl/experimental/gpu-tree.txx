@@ -28,6 +28,11 @@
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include <thrust/system/cuda/execution_policy.h>
 #endif
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <thrust/iterator/transform_iterator.h>
+
+#include <cub/device/device_memcpy.cuh>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -2009,14 +2014,29 @@ template <class T> struct BlockCopyFunctor {
   }
 };
 
+/** The address of block `i`, `base + off[i] * w`. */
+template <class P> struct BlockPtr {
+  P* base;
+  const Long* off;
+  Long w;
+  SCTL_GPU_HD P* operator()(Long i) const { return base + off[i] * w; }
+};
+
+/** The size of block `i` in bytes. */
+struct BlockBytes {
+  const Long* len;
+  Long item_bytes;
+  SCTL_GPU_HD Long operator()(Long i) const { return len[i] * item_bytes; }
+};
+
 /**
  * Copy `nb` variable-length blocks: `dst[dstoff[i]*w + j] = src[srcoff[i]*w + j]` for `j < len[i]*w`.
  * A scatter rather than a gather, so destination elements no block covers are left alone.
  *
- * One thread per block, and only the blocks' bounds ever reach the device. Naming each element's
- * source and destination outright would instead cost an eight-byte pair for every element moved,
- * which is many times the traffic of the copy it is arranging. Every caller passes node-granular
- * blocks, so `nb` runs with the node count and the blocks are individually small.
+ * Only the blocks' bounds ever reach the device. Naming each element's source and destination
+ * outright would instead cost an eight-byte pair for every element moved, which is many times the
+ * traffic of the copy it is arranging. Under CUDA, cub's batched memcpy spreads the blocks' bytes over
+ * the device; elsewhere one thread copies each block.
  */
 template <template <class...> class DevVec, class Policy, class T>
 void blockCopy(const Policy& pol, T* dst, const T* src,
@@ -2034,6 +2054,17 @@ void blockCopy(const Policy& pol, T* dst, const T* src,
   const Long* const so_p = thrust::raw_pointer_cast(so.data());
   const Long* const doff_p = thrust::raw_pointer_cast(doff.data());
   const Long* const l_p = thrust::raw_pointer_cast(l.data());
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+  const thrust::counting_iterator<Long> blocks(0);
+  const auto from = thrust::make_transform_iterator(blocks, BlockPtr<const T>{src, so_p, w});
+  const auto to = thrust::make_transform_iterator(blocks, BlockPtr<T>{dst, doff_p, w});
+  const auto bytes = thrust::make_transform_iterator(blocks, BlockBytes{l_p, w * (Long)sizeof(T)});
+  std::size_t tmp_bytes = 0;
+  SCTL_ASSERT(cub::DeviceMemcpy::Batched(nullptr, tmp_bytes, from, to, bytes, nb) == cudaSuccess);
+  DeviceScratch<char, DevVec> tmp(std::max<std::size_t>(tmp_bytes, 1));  // a null buffer would mean a size query
+  SCTL_ASSERT(cub::DeviceMemcpy::Batched(thrust::raw_pointer_cast(tmp.data()), tmp_bytes, from, to, bytes, nb) == cudaSuccess);
+  (void)pol;
+#else
   // A byte at a time would leave most of the memory path idle, so regroup the copy into words
   // where the widths and both bases allow it. Callers pass byte buffers, hence `sizeof(T) == 1`.
   using Word = std::uint64_t;
@@ -2046,6 +2077,7 @@ void blockCopy(const Policy& pol, T* dst, const T* src,
     }
   }
   thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nb, BlockCopyFunctor<T>{src, dst, so_p, doff_p, l_p, w});
+#endif
 }
 
 /**
