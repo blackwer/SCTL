@@ -1876,6 +1876,7 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
     owned_begin_ = owned[0];
     owned_end_ = owned[1];
     host_mid_stale_ = true;
+    halo_plan_.stale = ancestor_plan_.stale = true;
     // a root-only tree sorts nothing
     refine_coord_ = ((Long)refine_keys_.size() * DIM == coord.size() && coord.size()) ? coord.data() : nullptr;
     refine_coord_n_ = coord.size();
@@ -2135,30 +2136,52 @@ void blockAdd(const Policy& pol, T* dst, const T* src, sctl::ConstIterator<Long>
 }
 
 /**
- * Send rank p the nodes `smid[sndsp[p], sndsp[p+1])` and, for each of them that this rank holds
- * (found in `nmid`), its `cnt` items of `w` bytes out of `data`; receive the same from every rank.
- * `consume` then sees the Nr received nodes with their item counts, item offsets and packed bytes.
+ * The plan for sending rank p the nodes `smid[sndsp[p], sndsp[p+1])`, with each node found in `nmid` on
+ * both sides. It depends only on the tree, so it serves every exchange until the next rebuild.
  */
-template <Integer DIM, template <class...> class DevVec, class Policy, class Consume>
-void exchangeBlocks(const Policy& pol, const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns, sctl::ConstIterator<Long> sncnt,
-                    sctl::ConstIterator<Morton<DIM>> nmid, Long Nn, const sctl::Vector<Long>& cnt, sctl::ConstIterator<Long> dsp,
-                    const DevVec<char>& data, Long w, Consume&& consume) {
+template <Integer DIM, class Plan>
+void planBlocks(const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns, sctl::ConstIterator<Long> sncnt,
+                sctl::ConstIterator<Morton<DIM>> nmid, Long Nn, Plan& plan) {
   const Long np = comm.Size();
-  sctl::ScratchBuf<Long> sndsp(np + 1), rncnt(np), rndsp(np + 1);
-  detail::scanv(sndsp.begin(), sncnt, np);
-  comm.Alltoall(sncnt, 1, rncnt.begin(), 1);
-  const Long Nr = detail::scanv(rndsp.begin(), rncnt.begin(), np);
+  plan.sncnt.ReInit(np);
+  plan.rncnt.ReInit(np);
+  for (Long p = 0; p < np; p++) plan.sncnt[p] = sncnt[p];
+  comm.Alltoall(plan.sncnt.begin(), 1, plan.rncnt.begin(), 1);
+  sctl::ScratchBuf<Long> sndsp(np + 1), rndsp(np + 1);
+  detail::scanv(sndsp.begin(), plan.sncnt.begin(), np);
+  const Long Nr = detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
   sctl::ScratchBuf<Morton<DIM>> rmid(Nr);
-  comm.Alltoallv(smid, sncnt, sndsp.begin(), rmid.begin(), rncnt.begin(), rndsp.begin());
+  comm.Alltoallv(smid, plan.sncnt.begin(), sndsp.begin(), rmid.begin(), plan.rncnt.begin(), rndsp.begin());
+  plan.sidx.ReInit(Ns);
+  plan.ridx.ReInit(Nr);
+  #pragma omp parallel for schedule(static) if (Ns > 256)
+  for (Long i = 0; i < Ns; i++) plan.sidx[i] = findNode<DIM>(nmid, Nn, smid[i]);
+  #pragma omp parallel for schedule(static) if (Nr > 256)
+  for (Long i = 0; i < Nr; i++) plan.ridx[i] = findNode<DIM>(nmid, Nn, rmid[i]);
+  plan.stale = false;
+}
+
+/**
+ * Send each rank its nodes of `plan` with their `cnt` items of `w` bytes out of `data`, and receive the
+ * same. `consume` then sees the received nodes as my indices with their item counts, item offsets and
+ * packed bytes.
+ */
+template <template <class...> class DevVec, class Policy, class Plan, class Consume>
+void exchangeBlocks(const Policy& pol, const Comm& comm, const Plan& plan, const sctl::Vector<Long>& cnt, sctl::ConstIterator<Long> dsp,
+                    const DevVec<char>& data, Long w, Consume&& consume) {
+  const Long np = comm.Size(), Ns = plan.sidx.Dim(), Nr = plan.ridx.Dim();
+  sctl::ScratchBuf<Long> sndsp(np + 1), rndsp(np + 1);
+  detail::scanv(sndsp.begin(), plan.sncnt.begin(), np);
+  detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
 
   sctl::ScratchBuf<Long> sdcnt(Ns), rdcnt(Nr), soff(Ns);
   #pragma omp parallel for schedule(static) if (Ns > 256)
-  for (Long i = 0; i < Ns; i++) {  // my nodes among the requests, and how many items each carries
-    const Long k = findNode<DIM>(nmid, Nn, smid[i]);
+  for (Long i = 0; i < Ns; i++) {  // how many items each requested node carries here
+    const Long k = plan.sidx[i];
     sdcnt[i] = (k >= 0 ? cnt[k] : 0);
     soff[i] = (k >= 0 ? dsp[k] : 0);
   }
-  comm.Alltoallv(sdcnt.begin(), sncnt, sndsp.begin(), rdcnt.begin(), rncnt.begin(), rndsp.begin());
+  comm.Alltoallv(sdcnt.begin(), plan.sncnt.begin(), sndsp.begin(), rdcnt.begin(), plan.rncnt.begin(), rndsp.begin());
 
   sctl::ScratchBuf<Long> sddsp(Ns + 1), rddsp(Nr + 1);
   const Long Nsend = detail::scanv(sddsp.begin(), sdcnt.begin(), Ns);
@@ -2171,7 +2194,7 @@ void exchangeBlocks(const Policy& pol, const Comm& comm, sctl::ConstIterator<Mor
     rbc[p] = (rddsp[rndsp[p + 1]] - rddsp[rndsp[p]]) * w;
   }
   detail::alltoallv<DevVec>(pol, thrust::raw_pointer_cast(sbuf.data()), thrust::raw_pointer_cast(rbuf.data()), sbc, rbc, Long(1), comm);
-  consume(Nr, (sctl::ConstIterator<Morton<DIM>>)rmid.begin(), (sctl::ConstIterator<Long>)rdcnt.begin(), (sctl::ConstIterator<Long>)rddsp.begin(), (const char*)thrust::raw_pointer_cast(rbuf.data()));
+  consume(Nr, (sctl::ConstIterator<Long>)plan.ridx.begin(), (sctl::ConstIterator<Long>)rdcnt.begin(), (sctl::ConstIterator<Long>)rddsp.begin(), (const char*)thrust::raw_pointer_cast(rbuf.data()));
 }
 
 }  // namespace detail_bcast
@@ -2189,23 +2212,18 @@ void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
   const Long Nn = (Long)node_mid_.size();
   SCTL_ASSERT(cnt.Dim() == Nn);
 
-  const sctl::ConstIterator<Morton<DIM>> nmid = hostNodeMID();
+  if (halo_plan_.stale)  // the halo send list: which of my nodes each rank wants
+    detail_bcast::planBlocks<DIM>(comm_, hostUserMID(), (Long)user_mid_.size(), user_cnt_.begin(), hostNodeMID(), Nn, halo_plan_);
   sctl::ScratchBuf<Long> dsp(Nn + 1);
   const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
   const Long w = detail::globalDof((Long)data.size(), nitem, comm_);  // bytes per item; Broadcast only copies
 
-  const Long Ns = (Long)user_mid_.size();  // the halo send list: which of my nodes each rank wants
   const Long ob = owned_begin_, oe = owned_end_;
-  detail_bcast::exchangeBlocks<DIM, DevVec>(pol, comm_, hostUserMID(), Ns, user_cnt_.begin(), nmid, Nn, cnt, dsp.begin(), data, w,
-      [&pol, &data, &cnt, nmid, &dsp, Nn, w, ob, oe](Long Nr, sctl::ConstIterator<Morton<DIM>> rmid, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
-        sctl::ScratchBuf<Long> ridx(Nr);
-        #pragma omp parallel for schedule(static) if (Nr > 256)
-        for (Long i = 0; i < Nr; i++) {
-          ridx[i] = detail_bcast::findNode<DIM>(nmid, Nn, rmid[i]);
-          SCTL_ASSERT(ridx[i] >= 0);
-        }
+  detail_bcast::exchangeBlocks<DevVec>(pol, comm_, halo_plan_, cnt, dsp.begin(), data, w,
+      [&pol, &data, &cnt, &dsp, Nn, w, ob, oe](Long Nr, sctl::ConstIterator<Long> ridx, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
+        for (Long i = 0; i < Nr; i++) SCTL_ASSERT(ridx[i] >= 0);
         // where each arriving block is written, given the offsets the nodes will have
-        const auto packRecv = [Nr, rdcnt, rddsp, &ridx](sctl::ConstIterator<Long> off, sctl::Iterator<Long> a, sctl::Iterator<Long> b, sctl::Iterator<Long> l) {
+        const auto packRecv = [Nr, rdcnt, rddsp, ridx](sctl::ConstIterator<Long> off, sctl::Iterator<Long> a, sctl::Iterator<Long> b, sctl::Iterator<Long> l) {
           Long m = 0;
           for (Long i = 0; i < Nr; i++) {
             if (!rdcnt[i]) continue;
@@ -2271,12 +2289,7 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
   sctl::Vector<Long>& cnt = NodeCnt_(name);
   const Long Nn = (Long)node_mid_.size();
   SCTL_ASSERT(cnt.Dim() == Nn);
-  const sctl::ConstIterator<Morton<DIM>> nmid = hostNodeMID();
-  sctl::ScratchBuf<Long> dsp(Nn + 1);
-  const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
-  const Long dof = detail::globalDof((Long)data.size() / (Long)sizeof(ValueType), nitem, comm_);
-
-  { // the ancestors of my first node are shared with earlier ranks; send them my partial values
+  if (ancestor_plan_.stale) { // the ancestors of my first node are shared with earlier ranks
     const Long Ns = mins_[rank].Depth();
     sctl::ScratchBuf<Morton<DIM>> smid(Ns);
     for (Long d = 0; d < Ns; d++) smid[d] = mins_[rank].Ancestor(d);
@@ -2286,8 +2299,15 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
       const Long b = std::lower_bound(smid.begin(), smid.begin() + Ns, (p + 1 == np ? Morton<DIM>().Next() : mins_[p + 1])) - smid.begin();
       sncnt[p] = b - a;
     }
-    detail_bcast::exchangeBlocks<DIM, DevVec>(pol, comm_, smid.begin(), Ns, sncnt.begin(), nmid, Nn, cnt, dsp.begin(), data, dof * (Long)sizeof(ValueType),
-        [&pol, &data, &cnt, nmid, &dsp, Nn, dof](Long Nr, sctl::ConstIterator<Morton<DIM>> rmid, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
+    detail_bcast::planBlocks<DIM>(comm_, smid.begin(), Ns, sncnt.begin(), hostNodeMID(), Nn, ancestor_plan_);
+  }
+  sctl::ScratchBuf<Long> dsp(Nn + 1);
+  const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
+  const Long dof = detail::globalDof((Long)data.size() / (Long)sizeof(ValueType), nitem, comm_);
+
+  { // send them my partial values
+    detail_bcast::exchangeBlocks<DevVec>(pol, comm_, ancestor_plan_, cnt, dsp.begin(), data, dof * (Long)sizeof(ValueType),
+        [&pol, &data, &cnt, &dsp, dof](Long Nr, sctl::ConstIterator<Long> ridx, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
           // Add the received blocks into the nodes they belong to, in one pass. Several ranks can
           // send the same shared ancestor, so group the contributions by node first.
           ValueType* const d = (ValueType*)thrust::raw_pointer_cast(data.data());
@@ -2296,7 +2316,7 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
           Long m = 0;
           for (Long i = 0; i < Nr; i++) {
             if (!rdcnt[i]) continue;
-            const Long idx = detail_bcast::findNode<DIM>(nmid, Nn, rmid[i]);
+            const Long idx = ridx[i];
             SCTL_ASSERT_MSG(idx >= 0, "GPUTree::ReduceBroadcast: received a node this rank does not hold");
             SCTL_ASSERT_MSG(cnt[idx] == rdcnt[i], "GPUTree::ReduceBroadcast: item count differs from the sender's");
             hit[m++] = std::make_pair(idx, rddsp[i]);

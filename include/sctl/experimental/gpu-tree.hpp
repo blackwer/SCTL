@@ -264,6 +264,13 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   mutable sctl::Vector<Morton<DIM>> node_mid_host_;  ///< node_mid_ on the host; a device backend only
   mutable sctl::Vector<Morton<DIM>> user_mid_host_;  ///< user_mid_ likewise
   mutable bool host_mid_stale_ = true;               ///< whether those two still describe the tree
+
+  /** For one send list: nodes sent to and received from each rank, and my index of each node sent and received (-1 if not held). */
+  struct BlockPlan {
+    sctl::Vector<Long> sncnt, rncnt, sidx, ridx;
+    bool stale = true;
+  };
+  BlockPlan halo_plan_, ancestor_plan_;  ///< Broadcast's halo; ReduceBroadcast's shared ancestors
   DevVec<NodeAttr> node_attr_;
   NodeLists<DevVec> node_lists_;
   Long owned_begin_ = 0, owned_end_ = 0;
