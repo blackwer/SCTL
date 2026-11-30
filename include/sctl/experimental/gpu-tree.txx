@@ -387,6 +387,16 @@ template <class T> SCTL_GPU_HD Long lowerBound(const T* v, Long lo, Long hi, con
   return lo;
 }
 
+/** Index of `key` in the sorted `v[0, n)`, or -1. */
+template <class T> struct FindFunctor {
+  const T* v;
+  Long n;
+  SCTL_GPU_HD Long operator()(const T& key) const {
+    const Long k = lowerBound(v, Long(0), n, key);
+    return (k < n && !(key < v[k])) ? k : -1;
+  }
+};
+
 enum class WalkMode { Count, Write };
 
 // DFS pre-order walk over a sorted anchor range, from start_node to end_target (exclusive); the
@@ -1417,9 +1427,9 @@ template <Integer DIM> struct GhostPairToMid {
 // Splice ghost placeholders into `tree`; outputs the [begin, end) index range of the owned nodes
 // within the updated list. halo_size < 0 exchanges no neighbor nodes but still splices the coarse
 // complete-tree fill, so the list is full-domain on every rank (as in Tree::UpdateRefinement).
-template <Integer DIM, template <class...> class DevVec>
+template <Integer DIM, template <class...> class DevVec, class Halo>
 void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>>& mins, const Comm& comm, Integer halo_size, sctl::Periodicity periodicity, Long& owned_begin, Long& owned_end,
-                   DevVec<Morton<DIM>>* user_mid = nullptr, sctl::Vector<Long>* user_cnt = nullptr) {
+                   Halo* halo) {
   using NodeT = Morton<DIM>;
   const Long rank = comm.Rank();
   const Long np = comm.Size();
@@ -1427,12 +1437,8 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
   const Long Nn = static_cast<Long>(tree.size());
   owned_begin = 0;
   owned_end = Nn;
-  if (np == 1) {  // no peer wants anything, but the halo send list still has to say so
-    if (user_mid) user_mid->resize(0);
-    if (user_cnt) {
-      if (user_cnt->Dim() != np) user_cnt->ReInit(np);
-      user_cnt->SetZero();
-    }
+  if (np == 1) {  // no peer wants anything, but the halo still has to say so
+    if (halo) halo->clear(np);
     return;
   }
 
@@ -1479,15 +1485,6 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
     Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pairs, npairs, keys_d, comm);
     thrust::transform(pol, pairs.begin(), pairs.begin() + npairs, send_mid.begin(), GhostPairToMid<DIM>{});
   }
-  if (user_mid) {  // the halo send list: which of my nodes each rank wants as a ghost
-    user_mid->resize(npairs);
-    thrust::copy(pol, send_mid.begin(), send_mid.begin() + npairs, user_mid->begin());
-  }
-  if (user_cnt) {  // the caller's vector may be a view, so keep it when it already fits
-    if (user_cnt->Dim() != np) user_cnt->ReInit(np);
-    sctl::omp_par::copy(scnt.begin(), scnt.begin() + np, user_cnt->begin());
-  }
-
   DeviceScratch<NodeT, DevVec> ghost(Nrecv);
   detail::alltoallv<DevVec>(pol, thrust::raw_pointer_cast(send_mid.data()), thrust::raw_pointer_cast(ghost.data()), scnt, rcnt, sizeof(NodeT), comm);
   // sorted: each source's segment is sorted and source owned-intervals are ordered
@@ -1511,6 +1508,18 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
   tree.swap(merged);
   owned_begin = L;
   owned_end = L + Nn;
+
+  if (halo) {  // the exchange above, with each node sent and received found in the merged list
+    halo->scnt.ReInit(np);
+    halo->rcnt.ReInit(np);
+    std::copy(scnt.begin(), scnt.begin() + np, halo->scnt.begin());
+    std::copy(rcnt.begin(), rcnt.begin() + np, halo->rcnt.begin());
+    const detail::FindFunctor<NodeT> find{thrust::raw_pointer_cast(tree.data()), (Long)tree.size()};
+    halo->sidx.resize(npairs);
+    halo->ridx.resize(Nrecv);
+    thrust::transform(pol, send_mid.begin(), send_mid.end(), halo->sidx.begin(), find);
+    thrust::transform(pol, ghost.begin(), ghost.end(), halo->ridx.begin(), find);
+  }
 }
 
 }  // namespace detail_addGhostNodes
@@ -1633,7 +1642,7 @@ template <Integer DIM> struct NbrPropagateFunctor {
 // smallest per-rank count. Concatenated over ranks, the output matches the single-rank build.
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, DevVec<Morton<DIM>>* user_mid, sctl::Vector<Long>* user_cnt, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm) {
+void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm) {
 
   using MortonT = MortonCode<DIM>;
   const auto pol = detail::scratch_policy<DevVec, MortonT>();
@@ -1687,11 +1696,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     tree.resize(rank == 0 ? 1 : 0);
     if (rank == 0) tree[0] = Morton<DIM>{};
     for (Long r = 0; r < np; r++) mins[r] = (r == 0 ? Morton<DIM>{} : Morton<DIM>{}.Next());
-    if (user_mid) user_mid->resize(0);
-    if (user_cnt) {
-      if (user_cnt->Dim() != np) user_cnt->ReInit(np);
-      user_cnt->SetZero();
-    }
+    if (halo) halo->clear(np);
     fillOutputs(0, (Long)tree.size());
     return;
   }
@@ -1809,7 +1814,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
   }
 
   Long owned_begin = 0, owned_end = Long(tree.size());
-  detail_addGhostNodes::addGhostNodes<DIM>(tree, mins, comm, halo_size, periodicity, owned_begin, owned_end, user_mid, user_cnt);
+  detail_addGhostNodes::addGhostNodes<DIM>(tree, mins, comm, halo_size, periodicity, owned_begin, owned_end, halo);
 
   fillOutputs(owned_begin, owned_end);
 }
@@ -1872,10 +1877,9 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
     Long owned[2] = {0, 0};
     refine_keys_.clear();
     buildTreeDist(node_mid_, coord, M, comm_, balance21, periodicity, halo_size, owned,
-                  &mins_[0], &node_attr_, &node_lists_, &user_mid_, &user_cnt_, &refine_keys_, &refine_perm_);  // np >= 1
+                  &mins_[0], &node_attr_, &node_lists_, &halo_, &refine_keys_, &refine_perm_);  // np >= 1
     owned_begin_ = owned[0];
     owned_end_ = owned[1];
-    host_mid_stale_ = true;
     halo_plan_.stale = ancestor_plan_.stale = true;
     // a root-only tree sorts nothing
     refine_coord_ = ((Long)refine_keys_.size() * DIM == coord.size() && coord.size()) ? coord.data() : nullptr;
@@ -1993,12 +1997,6 @@ void GPUTree<Real, DIM, DevVec>::dataView(View<VT>& data, sctl::Vector<Long>& cn
 
 
 namespace detail_bcast {
-
-/** Index of `m` in the sorted `nmid[0, Nn)`, or -1. */
-template <Integer DIM> Long findNode(sctl::ConstIterator<Morton<DIM>> nmid, Long Nn, const Morton<DIM>& m) {
-  const Long k = std::lower_bound(nmid, nmid + Nn, m) - nmid;
-  return (k < Nn && nmid[k] == m) ? k : -1;
-}
 
 /** One whole block per call: `dst[dstoff[i]*w + j] = src[srcoff[i]*w + j]` for `j < len[i]*w`. */
 template <class T> struct BlockCopyFunctor {
@@ -2140,12 +2138,12 @@ void blockAdd(const Policy& pol, T* dst, const T* src, sctl::ConstIterator<Long>
 }
 
 /**
- * The plan for sending rank p the nodes `smid[sndsp[p], sndsp[p+1])`, with each node found in `nmid` on
+ * The plan for sending rank p the nodes `smid[sndsp[p], sndsp[p+1])`, with each node found in `nodes` on
  * both sides. It depends only on the tree, so it serves every exchange until the next rebuild.
  */
-template <Integer DIM, class Plan>
+template <Integer DIM, template <class...> class DevVec, class Plan>
 void planBlocks(const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns, sctl::ConstIterator<Long> sncnt,
-                sctl::ConstIterator<Morton<DIM>> nmid, Long Nn, Plan& plan) {
+                const DevVec<Morton<DIM>>& nodes, Plan& plan) {
   const Long np = comm.Size();
   plan.sncnt.ReInit(np);
   plan.rncnt.ReInit(np);
@@ -2156,12 +2154,20 @@ void planBlocks(const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns
   const Long Nr = detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
   sctl::ScratchBuf<Morton<DIM>> rmid(Nr);
   comm.Alltoallv(smid, plan.sncnt.begin(), sndsp.begin(), rmid.begin(), plan.rncnt.begin(), rndsp.begin());
-  plan.sidx.ReInit(Ns);
-  plan.ridx.ReInit(Nr);
-  #pragma omp parallel for schedule(static) if (Ns > 256)
-  for (Long i = 0; i < Ns; i++) plan.sidx[i] = findNode<DIM>(nmid, Nn, smid[i]);
-  #pragma omp parallel for schedule(static) if (Nr > 256)
-  for (Long i = 0; i < Nr; i++) plan.ridx[i] = findNode<DIM>(nmid, Nn, rmid[i]);
+  { // searched where the node list lives, so only the keys and their indices cross the bus
+    sctl::ScratchBuf<Morton<DIM>> key(Ns + Nr);
+    std::copy(smid, smid + Ns, key.begin());
+    std::copy(rmid.begin(), rmid.begin() + Nr, key.begin() + Ns);
+    DeviceScratch<Morton<DIM>, DevVec> key_d(Ns + Nr);
+    DeviceScratch<Long, DevVec> idx_d(Ns + Nr);
+    detail::hostToDevice(key.begin(), Ns + Nr, key_d.begin());
+    thrust::transform(detail::scratch_policy<DevVec, Morton<DIM>>(), key_d.begin(), key_d.end(), idx_d.begin(),
+                      detail::FindFunctor<Morton<DIM>>{thrust::raw_pointer_cast(nodes.data()), (Long)nodes.size()});
+    plan.sidx.ReInit(Ns);
+    plan.ridx.ReInit(Nr);
+    detail::deviceToHost(idx_d.data(), Ns, plan.sidx.begin());
+    detail::deviceToHost(idx_d.data() + Ns, Nr, plan.ridx.begin());
+  }
   plan.stale = false;
 }
 
@@ -2216,8 +2222,15 @@ void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
   const Long Nn = (Long)node_mid_.size();
   SCTL_ASSERT(cnt.Dim() == Nn);
 
-  if (halo_plan_.stale)  // the halo send list: which of my nodes each rank wants
-    detail_bcast::planBlocks<DIM>(comm_, hostUserMID(), (Long)user_mid_.size(), user_cnt_.begin(), hostNodeMID(), Nn, halo_plan_);
+  if (halo_plan_.stale) {  // the halo the build exchanged, with its indices brought to the host
+    halo_plan_.sncnt = halo_.scnt;
+    halo_plan_.rncnt = halo_.rcnt;
+    halo_plan_.sidx.ReInit((Long)halo_.sidx.size());
+    halo_plan_.ridx.ReInit((Long)halo_.ridx.size());
+    detail::deviceToHost(halo_.sidx.data(), halo_plan_.sidx.Dim(), halo_plan_.sidx.begin());
+    detail::deviceToHost(halo_.ridx.data(), halo_plan_.ridx.Dim(), halo_plan_.ridx.begin());
+    halo_plan_.stale = false;
+  }
   sctl::ScratchBuf<Long> dsp(Nn + 1);
   const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
   const Long w = detail::globalDof((Long)data.size(), nitem, comm_);  // bytes per item; Broadcast only copies
@@ -2303,7 +2316,7 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
       const Long b = std::lower_bound(smid.begin(), smid.begin() + Ns, (p + 1 == np ? Morton<DIM>().Next() : mins_[p + 1])) - smid.begin();
       sncnt[p] = b - a;
     }
-    detail_bcast::planBlocks<DIM>(comm_, smid.begin(), Ns, sncnt.begin(), hostNodeMID(), Nn, ancestor_plan_);
+    detail_bcast::planBlocks<DIM, DevVec>(comm_, smid.begin(), Ns, sncnt.begin(), node_mid_, ancestor_plan_);
   }
   sctl::ScratchBuf<Long> dsp(Nn + 1);
   const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
@@ -2348,43 +2361,14 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::fillHostMID() const {
-  if (!host_mid_stale_) return;
-  if (node_mid_host_.Dim() != (Long)node_mid_.size()) node_mid_host_.ReInit((Long)node_mid_.size());
-  detail::deviceToHost(node_mid_.data(), node_mid_host_.Dim(), node_mid_host_.begin());
-  if (user_mid_host_.Dim() != (Long)user_mid_.size()) user_mid_host_.ReInit((Long)user_mid_.size());
-  detail::deviceToHost(user_mid_.data(), user_mid_host_.Dim(), user_mid_host_.begin());
-  host_mid_stale_ = false;
-}
-
-template <class Real, Integer DIM, template <class...> class DevVec>
-sctl::ConstIterator<Morton<DIM>> GPUTree<Real, DIM, DevVec>::hostNodeMID() const {
-  if constexpr (detail::is_device_vector_v<DevVec<char>>) {
-    fillHostMID();
-    return node_mid_host_.begin();
-  } else {
-    return sctl::Ptr2ConstItr<Morton<DIM>>(thrust::raw_pointer_cast(node_mid_.data()), (Long)node_mid_.size());
-  }
-}
-
-template <class Real, Integer DIM, template <class...> class DevVec>
-sctl::ConstIterator<Morton<DIM>> GPUTree<Real, DIM, DevVec>::hostUserMID() const {
-  if constexpr (detail::is_device_vector_v<DevVec<char>>) {
-    fillHostMID();
-    return user_mid_host_.begin();
-  } else {
-    return sctl::Ptr2ConstItr<Morton<DIM>>(thrust::raw_pointer_cast(user_mid_.data()), (Long)user_mid_.size());
-  }
-}
-
-template <class Real, Integer DIM, template <class...> class DevVec>
 void GPUTree<Real, DIM, DevVec>::WriteTreeVTK(std::string fname, bool show_ghost) const {
   using VTKReal = typename sctl::VTUData::VTKReal;
   sctl::VTUData vtu_data;
   if (DIM <= 3) {  // one cell per leaf, its 2^DIM corners as points
     static constexpr Integer Ncorner = (1u << DIM);
     const Long Nn = (Long)node_mid_.size();
-    const sctl::ConstIterator<Morton<DIM>> mid = hostNodeMID();
+    sctl::ScratchBuf<Morton<DIM>> mid(Nn);
+    detail::deviceToHost(node_mid_.data(), Nn, mid.begin());
     sctl::ScratchBuf<NodeAttr> attr(Nn);
     detail::deviceToHost(node_attr_.data(), Nn, attr.begin());
 

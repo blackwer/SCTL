@@ -240,16 +240,30 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
 
  private:
 
+  /** The halo as the build exchanges it: per rank, how many of my nodes it ghosts and how many of its nodes I
+   *  ghost, and the index in the node list of each node sent and received, in exchange order. */
+  struct HaloLists {
+    sctl::Vector<Long> scnt, rcnt;
+    DevVec<Long> sidx, ridx;
+    void clear(Long np) {
+      scnt.ReInit(np);
+      rcnt.ReInit(np);
+      scnt.SetZero();
+      rcnt.SetZero();
+      sidx.resize(0);
+      ridx.resize(0);
+    }
+  };
+
   /**
    * The build step of `UpdateRefinement`, into caller-owned vectors: `tree` is this rank's full
    * linear tree slice (`(code, depth)` order, complete over the domain, coarse outside the halo),
    * `owned_range` its own [begin,end) within it, `partition` the first node of each rank (np
    * entries, caller-allocated), `node_attr` the Leaf/Ghost flags, `node_lists` the connectivity,
-   * `user_mid`/`user_cnt` the halo send list and its per-rank counts. Each output pointer may be
-   * null. Collective. When all particles fit one leaf, rank 0 holds the root alone and every other
-   * rank an empty tree.
+   * `halo` the halo exchange the build performed. Each output pointer may be null. Collective. When
+   * all particles fit one leaf, rank 0 holds the root alone and every other rank an empty tree.
    */
-  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, DevVec<Morton<DIM>>* user_mid, sctl::Vector<Long>* user_cnt, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm);
+  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm);
 
   /** The view behind both `GetData` overloads; `VT` may be const. */
   template <class VT> void dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const;
@@ -259,11 +273,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
 
   sctl::Vector<Morton<DIM>> mins_;
   DevVec<Morton<DIM>> node_mid_;
-  DevVec<Morton<DIM>> user_mid_;   ///< halo send list: my nodes, grouped by the rank that ghosts them
-  sctl::Vector<Long> user_cnt_;    ///< np entries: how many of them go to each rank
-  mutable sctl::Vector<Morton<DIM>> node_mid_host_;  ///< node_mid_ on the host; a device backend only
-  mutable sctl::Vector<Morton<DIM>> user_mid_host_;  ///< user_mid_ likewise
-  mutable bool host_mid_stale_ = true;               ///< whether those two still describe the tree
+  HaloLists halo_;
 
   /** For one send list: nodes sent to and received from each rank, and my index of each node sent and received (-1 if not held). */
   struct BlockPlan {
@@ -284,18 +294,6 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   std::map<std::string, sctl::Vector<Long>> node_cnt_;
 
   Comm comm_;
-
-  /**
-   * The node list and the halo send list, in host memory, where Broadcast and the VTK writer read
-   * them. Neither changes except at a refinement, so a device backend copies them once and then
-   * reuses them, and a host backend hands back its own storage and copies nothing. Taken on first
-   * use rather than at the refinement, so a tree whose data never crosses ranks pays nothing.
-   *
-   * @note Not safe against concurrent first calls, as with the collectives that read them.
-   */
-  sctl::ConstIterator<Morton<DIM>> hostNodeMID() const;
-  sctl::ConstIterator<Morton<DIM>> hostUserMID() const;
-  void fillHostMID() const;
 };
 
 /**
