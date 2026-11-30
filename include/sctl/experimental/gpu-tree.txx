@@ -2048,13 +2048,16 @@ void blockCopy(const Policy& pol, T* dst, const T* src,
     for (Long i = 0; i < nb; i++) std::memcpy(dst + dstoff[i] * w, src + srcoff[i] * w, len[i] * w * sizeof(T));
     return;
   }
-  DeviceScratch<Long, DevVec> so(nb), doff(nb), l(nb);
-  thrust::copy(srcoff, srcoff + nb, so.begin());
-  thrust::copy(dstoff, dstoff + nb, doff.begin());
-  thrust::copy(len, len + nb, l.begin());
-  const Long* const so_p = thrust::raw_pointer_cast(so.data());
-  const Long* const doff_p = thrust::raw_pointer_cast(doff.data());
-  const Long* const l_p = thrust::raw_pointer_cast(l.data());
+  // Batch the three uploads into a single buffer
+  sctl::ScratchBuf<Long> h(3 * nb);
+  std::copy(srcoff, srcoff + nb, h.begin());
+  std::copy(dstoff, dstoff + nb, h.begin() + nb);
+  std::copy(len, len + nb, h.begin() + 2 * nb);
+  DeviceScratch<Long, DevVec> bounds(3 * nb);
+  detail::hostToDevice(h.begin(), 3 * nb, bounds.begin());
+  const Long* const so_p = thrust::raw_pointer_cast(bounds.data());
+  const Long* const doff_p = so_p + nb;
+  const Long* const l_p = so_p + 2 * nb;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
   const thrust::counting_iterator<Long> blocks(0);
   const auto from = thrust::make_transform_iterator(blocks, BlockPtr<const T>{src, so_p, w});
@@ -2124,15 +2127,16 @@ void blockAdd(const Policy& pol, T* dst, const T* src, sctl::ConstIterator<Long>
     }
     return;
   }
-  const Long nc = gdsp[ng];
-  DeviceScratch<Long, DevVec> so(nc), doff(ng), l(ng), gd(ng + 1);
-  thrust::copy(srcoff, srcoff + nc, so.begin());
-  thrust::copy(dstoff, dstoff + ng, doff.begin());
-  thrust::copy(len, len + ng, l.begin());
-  thrust::copy(gdsp, gdsp + ng + 1, gd.begin());
-  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), ng, BlockAddFunctor<T>{
-      src, dst, thrust::raw_pointer_cast(so.data()), thrust::raw_pointer_cast(doff.data()),
-      thrust::raw_pointer_cast(l.data()), thrust::raw_pointer_cast(gd.data()), w});
+  const Long nc = gdsp[ng], nh = nc + 3 * ng + 1;
+  sctl::ScratchBuf<Long> h(nh);  // one upload, as in blockCopy
+  std::copy(srcoff, srcoff + nc, h.begin());
+  std::copy(dstoff, dstoff + ng, h.begin() + nc);
+  std::copy(len, len + ng, h.begin() + nc + ng);
+  std::copy(gdsp, gdsp + ng + 1, h.begin() + nc + 2 * ng);
+  DeviceScratch<Long, DevVec> bounds(nh);
+  detail::hostToDevice(h.begin(), nh, bounds.begin());
+  const Long* const b = thrust::raw_pointer_cast(bounds.data());
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), ng, BlockAddFunctor<T>{src, dst, b, b + nc, b + nc + ng, b + nc + 2 * ng, w});
 }
 
 /**
