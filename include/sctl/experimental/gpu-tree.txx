@@ -1846,7 +1846,8 @@ void GPUTree<Real, DIM, DevVec>::GetOwnedRange(Long& begin, Long& end) const {
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-GPUTree<Real, DIM, DevVec>::GPUTree(const Comm& comm) : comm_(comm) {
+GPUTree<Real, DIM, DevVec>::GPUTree(const Comm& comm, bool seed) : comm_(comm) {
+  if (!seed) return;
   // The coarsest uniform tree with at least one leaf per rank, as sctl::Tree builds it: one point
   // per cell of an n0^DIM grid, dealt out evenly, refined to one point per leaf. Every rank then
   // owns a non-empty range before any particle is added -- where a root-only tree would leave all
@@ -2453,7 +2454,7 @@ template <Integer DIM> void partitionCodes(sctl::Vector<MortonCode<DIM>>& codes,
 }  // namespace detail_ptTree
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
-PtTree<Real, DIM, DevVec, BaseTree>::PtTree(const Comm& comm) : BaseTree(comm) {
+PtTree<Real, DIM, DevVec, BaseTree>::PtTree(const Comm& comm, bool seed) : BaseTree(comm, seed) {
   detail_ptTree::partitionCodes<DIM>(partition_codes_, this->GetPartitionMID());
 }
 

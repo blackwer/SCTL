@@ -80,8 +80,11 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * Constructs a GPUTree object.
    *
    * @param comm_ Communicator.
+   * @param seed Build the coarse starting tree that lets data be attached before any refinement.
+   *        Without it the tree is empty until the first `UpdateRefinement`, which must then come
+   *        before any other call; for callers that refine at once.
    */
-  explicit GPUTree(const Comm& comm_ = Comm::Self());
+  explicit GPUTree(const Comm& comm_ = Comm::Self(), bool seed = true);
 
   /**
    * @return Vector of Morton IDs partitioning the processor domains.
@@ -317,8 +320,9 @@ class PtTree : public BaseTree {
    * Constructor for PtTree.
    *
    * @param comm Communication object for distributed computing. Defaults to Comm::Self().
+   * @param seed As for `GPUTree`: without the starting tree, `UpdateRefinement` must come first.
    */
-  explicit PtTree(const Comm& comm = Comm::Self());
+  explicit PtTree(const Comm& comm = Comm::Self(), bool seed = true);
 
   /**
    * Update refinement of the point tree based on given coordinates.
