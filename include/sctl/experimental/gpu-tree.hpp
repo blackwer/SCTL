@@ -262,8 +262,10 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * entries, caller-allocated), `node_attr` the Leaf/Ghost flags, `node_lists` the connectivity,
    * `halo` the halo exchange the build performed. Each output pointer may be null. Collective. When
    * all particles fit one leaf, rank 0 holds the root alone and every other rank an empty tree.
+   * `replicated`: every rank passes the same, complete particle set, so the partition is worked out
+   * locally and nothing is exchanged unless `balance21` or a halo asks for it.
    */
-  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm);
+  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm, bool replicated = false);
 
   /** The view behind both `GetData` overloads; `VT` may be const. */
   template <class VT> void dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const;

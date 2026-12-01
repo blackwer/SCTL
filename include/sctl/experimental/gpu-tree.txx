@@ -1476,8 +1476,10 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
 
   Long Nrecv = 0;
   sctl::ScratchBuf<Long> scnt(np), rcnt(np);
+  std::fill(scnt.begin(), scnt.end(), Long(0));
+  std::fill(rcnt.begin(), rcnt.end(), Long(0));
   DeviceScratch<NodeT, DevVec> send_mid(npairs);
-  { // per-destination segments and counts; pairs are sorted by (dest rank, node)
+  if (halo_size >= 0) { // per-destination segments and counts; pairs are sorted by (dest rank, node). Without a halo no rank sends anything, and halo_size is the same on every rank.
     sctl::ScratchBuf<GhostPair<DIM>> keys(np);
     for (Long r = 0; r < np; r++) keys[r] = GhostPair<DIM>{r, NodeT{}};
     DeviceScratch<GhostPair<DIM>, DevVec> keys_d(np);
@@ -1486,7 +1488,7 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
     thrust::transform(pol, pairs.begin(), pairs.begin() + npairs, send_mid.begin(), GhostPairToMid<DIM>{});
   }
   DeviceScratch<NodeT, DevVec> ghost(Nrecv);
-  detail::alltoallv<DevVec>(pol, thrust::raw_pointer_cast(send_mid.data()), thrust::raw_pointer_cast(ghost.data()), scnt, rcnt, sizeof(NodeT), comm);
+  if (halo_size >= 0) detail::alltoallv<DevVec>(pol, thrust::raw_pointer_cast(send_mid.data()), thrust::raw_pointer_cast(ghost.data()), scnt, rcnt, sizeof(NodeT), comm);
   // sorted: each source's segment is sorted and source owned-intervals are ordered
   const Long Nsplit = thrust::lower_bound(pol, ghost.begin(), ghost.end(), mins[rank]) - ghost.begin();
 
@@ -1642,15 +1644,16 @@ template <Integer DIM> struct NbrPropagateFunctor {
 // smallest per-rank count. Concatenated over ranks, the output matches the single-rank build.
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm) {
+void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm, bool replicated) {
 
   using MortonT = MortonCode<DIM>;
   const auto pol = detail::scratch_policy<DevVec, MortonT>();
   const Long rank = comm.Rank();
   const Long np = comm.Size();
 
-  const Long Nglob = [&coord, &comm]() {
+  const Long Nglob = [&coord, &comm, replicated]() {
     sctl::StaticArray<Long,2> N{(Long)coord.size()/DIM, 0};
+    if (replicated) return N[0];
     comm.Allreduce<sctl::CommOp::SUM>(N+0, N+1, 1);
     return N[1];
   }();
@@ -1730,8 +1733,28 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     if (sort_perm) sort_perm->swap(perm);
   }
 
+  // A rank's first node, from the particle M places before its first one (`ka`) and its first (`kb`).
+  const auto firstNode = [](const MortonT& ka, const MortonT& kb) {
+    uint8_t d = ka.CommonAncestor(kb).depth;
+    if (d < MAX_DEPTH) ++d;
+    return kb.Ancestor(d);
+  };
+
+  if (replicated) { // this rank's share of the even split below, with its halo, and every rank's first node, all from the one sorted list
+    M = std::min<Long>(M, Nglob / np);
+    SCTL_ASSERT_MSG(M >= 1, "GPUTree::UpdateRefinement: fewer particles than ranks; every rank needs at least one");
+    sctl::ScratchBuf<MortonT> h(Nglob);
+    detail::deviceToHost(pt_mid.data(), Nglob, h.begin());
+    mins[0] = Morton<DIM>{};
+    for (Long r = 1; r < np; r++) mins[r] = firstNode(h[r * Nglob / np - M], h[r * Nglob / np]);
+    const Long b = rank * Nglob / np - (rank > 0 ? M : 0), e = (rank + 1) * Nglob / np + (rank + 1 < np ? M : 0);
+    detail::resizeDiscard(alt, e - b);
+    thrust::copy(pol, pt_mid.begin() + b, pt_mid.begin() + e, alt.begin());
+    pt_mid.swap(alt);
+  }
+
   #ifdef SCTL_HAVE_MPI
-  if (np > 1) { // distributed sort
+  if (np > 1 && !replicated) { // distributed sort
     sctl::ScratchBuf<MortonT> spl_h(np - 1);
     detail_determineSplitters::determineSplitters(spl_h, pt_mid, comm);
     DeviceScratch<MortonT, DevVec> spl_d(np - 1);
@@ -1745,7 +1768,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     pt_mid.swap(alt);
   }
 
-  if (np > 1) { // M <- global_min(pt_mid.size(), M); repartition if necessary
+  if (np > 1 && !replicated) { // M <- global_min(pt_mid.size(), M); repartition if necessary
     Long Nloc = (Long)pt_mid.size(), Nloc_min = 0;
     comm.Allreduce<sctl::CommOp::MIN>(sctl::Ptr2ConstItr<Long>(&Nloc, 1), sctl::Ptr2Itr<Long>(&Nloc_min, 1), 1);
     if (Nloc_min < M) {  // repartition to an even split; received segments concatenate in global-index order, so pt_mid stays sorted
@@ -1757,7 +1780,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     SCTL_ASSERT_MSG(M >= 1, "GPUTree::UpdateRefinement: fewer particles than ranks; every rank needs at least one");
   }
 
-  if (np > 1) { // halo: pt_mid <-- [M from left | pt_mid | M from right] (empty halo on domain-edge ranks)
+  if (np > 1 && !replicated) { // halo: pt_mid <-- [M from left | pt_mid | M from right] (empty halo on domain-edge ranks)
     const Long recv0 = (rank > 0 ? M : 0);
     const Long recv1 = (rank < np - 1 ? M : 0);
     // The copy and the two Sendrecvs below cover the whole buffer -- an edge rank's missing halo
@@ -1781,15 +1804,8 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
   }
   #endif  // SCTL_HAVE_MPI
 
-  { // build mins
-    Morton<DIM> A{};
-    if (rank > 0) {
-      const MortonT ka = MortonT(pt_mid[0]);
-      const MortonT kb = MortonT(pt_mid[M]);
-      uint8_t d = ka.CommonAncestor(kb).depth;
-      if (d < MAX_DEPTH) ++d;
-      A = kb.Ancestor(d);
-    }
+  if (!replicated) { // build mins
+    const Morton<DIM> A = (rank > 0) ? firstNode(MortonT(pt_mid[0]), MortonT(pt_mid[M])) : Morton<DIM>{};
     comm.Allgather(sctl::Ptr2ConstItr<Morton<DIM>>(&A, 1), 1, mins.begin(), 1);
   }
 
@@ -1836,21 +1852,26 @@ GPUTree<Real, DIM, DevVec>::GPUTree(const Comm& comm) : comm_(comm) {
   // owns a non-empty range before any particle is added -- where a root-only tree would leave all
   // but the first owning nothing, so the first AddParticles would land the whole global particle
   // set on rank 0. An unrefined tree is still a valid one, so data can be attached immediately.
-  const Long np = comm_.Size(), rank = comm_.Rank();
+  // Every rank builds from the whole grid, so the build exchanges nothing.
+  const Long np = comm_.Size();
   Long n0 = 1;
   while (sctl::pow<DIM, Long>(n0) < np) n0++;
-  const Long N = sctl::pow<DIM, Long>(n0), beg = N * rank / np, end = N * (rank + 1) / np;
-  sctl::ScratchBuf<Real> h((end - beg) * DIM);
-  for (Long i = beg; i < end; i++) {
+  const Long N = sctl::pow<DIM, Long>(n0);
+  sctl::ScratchBuf<Real> h(N * DIM);
+  for (Long i = 0; i < N; i++) {
     Long idx = i;
     for (Integer k = 0; k < DIM; k++) {
-      h[(i - beg) * DIM + k] = (Real)(idx % n0) / (Real)n0;
+      h[i * DIM + k] = (Real)(idx % n0) / (Real)n0;
       idx /= n0;
     }
   }
   DevVec<Real> coord(h.size());
   thrust::copy(h.begin(), h.end(), coord.begin());
-  UpdateRefinement(coord);
+  mins_.ReInit(np);
+  Long owned[2] = {0, 0};
+  buildTreeDist(node_mid_, coord, 1, comm_, false, sctl::Periodicity::NONE, -1, owned, &mins_[0], &node_attr_, &node_lists_, &halo_, nullptr, nullptr, true);
+  owned_begin_ = owned[0];
+  owned_end_ = owned[1];
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
