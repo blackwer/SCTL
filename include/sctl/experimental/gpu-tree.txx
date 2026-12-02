@@ -804,7 +804,7 @@ using detail::is_device_vector_v;
 // -> exact global ranks -> refine until each is within tol. Un-splittable cuts (target inside a
 // duplicate run wider than tol) are frozen at the nearest achievable endpoint.
 template <class Type, template <class...> class DevVec>
-void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& pt, const Comm& comm) {
+void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& pt, const Comm& comm, const Long Ng) {
   constexpr Integer MAXIT = 50;
   constexpr Integer budget = 16;
   constexpr Long MAXP = 2 * budget;  // probes per rank per round
@@ -818,11 +818,6 @@ void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& p
   if (!ns) return;
 
   const Long Nl = static_cast<Long>(pt.size());
-  const Long Ng = [&Nl,&comm](){
-    Long g;
-    comm.Allreduce(sctl::Ptr2ConstItr<Long>(&Nl,1), sctl::Ptr2Itr<Long>(&g,1), 1, sctl::CommOp::SUM);
-    return g;
-  }();
   if (!Ng) return;
 
   const Long tol = std::max<Long>(1, Long(tolfrac * double(Ng) / double(np)));
@@ -1045,6 +1040,15 @@ void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& p
       for (Long k = 0; k < m; k++) splitters[up_cuts[k]] = sglob[k];
     }
   }
+}
+
+/** As above, summing the global count `Ng` here. */
+template <class Type, template <class...> class DevVec>
+void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& pt, const Comm& comm) {
+  const Long Nl = static_cast<Long>(pt.size());
+  Long Ng = 0;
+  comm.Allreduce(sctl::Ptr2ConstItr<Long>(&Nl, 1), sctl::Ptr2Itr<Long>(&Ng, 1), 1, sctl::CommOp::SUM);
+  determineSplitters(splitters, pt, comm, Ng);
 }
 
 }  // namespace detail_determineSplitters
@@ -1883,7 +1887,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
   #ifdef SCTL_HAVE_MPI
   if (np > 1 && !replicated) { // distributed sort
     sctl::ScratchBuf<MortonT> spl_h(np - 1);
-    detail_determineSplitters::determineSplitters(spl_h, pt_mid, comm);
+    detail_determineSplitters::determineSplitters(spl_h, pt_mid, comm, Nglob);
     DeviceScratch<MortonT, DevVec> spl_d(np - 1);
     detail::hostToDevice(spl_h.begin(), spl_h.end() - spl_h.begin(), spl_d.begin());
 
@@ -2070,7 +2074,8 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
     sctl::Vector<Long>& cnt = node_cnt_[name];
 
     sctl::ScratchBuf<Long> dsp(cnt.Dim() + 1);
-    const Long dof = detail::globalDof((Long)data.size(), detail::scanv(dsp.begin(), cnt.begin(), cnt.Dim()), comm_);
+    detail::scanv(dsp.begin(), cnt.begin(), cnt.Dim());
+    const Long dof = node_width_.at(name);  // bytes per item
     const Long data_begin = dsp[old_begin], data_count = dsp[old_end] - dsp[old_begin];
     Long Ndata = 0;  // items after the aggregation
     { // counts follow the nodes, then aggregate onto the new nodes
@@ -2098,9 +2103,8 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
 template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::AddData(const std::string& name, const DevVec<ValueType>& data, const sctl::Vector<Long>& cnt) {
-  const Long nitem = sctl::omp_par::reduce(cnt.begin(), cnt.Dim());
-  const Long dof = detail::globalDof((Long)data.size(), nitem, comm_);
-  addData_(name, nitem * dof * (Long)sizeof(ValueType), cnt);
+  const Long dof = detail::globalDof((Long)data.size(), sctl::omp_par::reduce(cnt.begin(), cnt.Dim()), comm_);
+  addData_(name, dof * (Long)sizeof(ValueType), cnt);
   DevVec<char>& dst = NodeData_(name);
   using It = detail::ScratchIterator<char, DevVec>;
   const It src(const_cast<char*>((const char*)thrust::raw_pointer_cast(data.data())));
@@ -2111,14 +2115,15 @@ template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::AddData(const std::string& name, Long dof, const sctl::Vector<Long>& cnt) {
   sctl::tree_detail::assert_same_dof(comm_, dof, "GPUTree::AddData");
-  addData_(name, sctl::omp_par::reduce(cnt.begin(), cnt.Dim()) * dof * (Long)sizeof(ValueType), cnt);
+  addData_(name, dof * (Long)sizeof(ValueType), cnt);
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::addData_(const std::string& name, Long bytes, const sctl::Vector<Long>& cnt) {
+void GPUTree<Real, DIM, DevVec>::addData_(const std::string& name, Long width, const sctl::Vector<Long>& cnt) {
   SCTL_ASSERT_MSG(cnt.Dim() == (Long)node_mid_.size(), "GPUTree::AddData: one count per tree node.");
-  node_data_[name].resize(bytes);
+  node_data_[name].resize(sctl::omp_par::reduce(cnt.begin(), cnt.Dim()) * width);
   node_cnt_[name] = cnt;
+  node_width_[name] = width;
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
@@ -2381,8 +2386,8 @@ void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
     halo_plan_.stale = false;
   }
   sctl::ScratchBuf<Long> dsp(Nn + 1);
-  const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
-  const Long w = detail::globalDof((Long)data.size(), nitem, comm_);  // bytes per item; Broadcast only copies
+  detail::scanv(dsp.begin(), cnt.begin(), Nn);
+  const Long w = node_width_.at(name);  // bytes per item; Broadcast only copies
 
   const Long ob = owned_begin_, oe = owned_end_;
   detail_bcast::exchangeBlocks<DevVec>(pol, comm_, halo_plan_, cnt, dsp.begin(), data, w,
@@ -2468,8 +2473,8 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
     detail_bcast::planBlocks<DIM, DevVec>(comm_, smid.begin(), Ns, sncnt.begin(), node_mid_, ancestor_plan_);
   }
   sctl::ScratchBuf<Long> dsp(Nn + 1);
-  const Long nitem = detail::scanv(dsp.begin(), cnt.begin(), Nn);
-  const Long dof = detail::globalDof((Long)data.size() / (Long)sizeof(ValueType), nitem, comm_);
+  detail::scanv(dsp.begin(), cnt.begin(), Nn);
+  const Long dof = node_width_.at(name) / (Long)sizeof(ValueType);
 
   { // send them my partial values
     detail_bcast::exchangeBlocks<DevVec>(pol, comm_, ancestor_plan_, cnt, dsp.begin(), data, dof * (Long)sizeof(ValueType),
@@ -2556,6 +2561,7 @@ void GPUTree<Real, DIM, DevVec>::DeleteData(const std::string& name) {
   SCTL_ASSERT_MSG(node_data_.find(name) != node_data_.end(), "GPUTree::DeleteData: unknown name.");
   node_data_.erase(name);
   node_cnt_.erase(name);
+  node_width_.erase(name);
   data_moved_by_derived_.erase(name);
 }
 
@@ -2630,7 +2636,7 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticles(const std::string& name, 
       kv.second.dof = 0;
     }
   }
-  AddParticleData(name, name, coord);
+  AddParticleData(name, name, coord, DIM);
   prof.toc();
 }
 
@@ -2638,7 +2644,14 @@ template <class Real, Integer DIM, template <class...> class DevVec, class BaseT
 void PtTree<Real, DIM, DevVec, BaseTree>::AddParticleData(const std::string& data_name, const std::string& particle_name, DataView<const Real, DevVec> data) {
   const auto it = groups_.find(particle_name);
   SCTL_ASSERT_MSG(it != groups_.end(), "PtTree::AddParticleData: unknown particle group.");
-  const Long dof = detail::globalDof((Long)data.size(), it->second.LocalCount(), this->GetComm());
+  AddParticleData(data_name, particle_name, data, detail::globalDof((Long)data.size(), it->second.LocalCount(), this->GetComm()));
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
+void PtTree<Real, DIM, DevVec, BaseTree>::AddParticleData(const std::string& data_name, const std::string& particle_name, DataView<const Real, DevVec> data, Long dof) {
+  const auto it = groups_.find(particle_name);
+  SCTL_ASSERT_MSG(it != groups_.end(), "PtTree::AddParticleData: unknown particle group.");
+  SCTL_ASSERT_MSG((Long)data.size() == dof * it->second.LocalCount(), "PtTree::AddParticleData: data must hold dof values per particle.");
   AddParticleData(data_name, particle_name, dof);
   // The items are this rank's own, so they go in the owned window. The counts come from the particle
   // group, whose ghost slots a Broadcast may have filled; those slots stay unwritten here, as they
@@ -2749,8 +2762,7 @@ void PtTree<Real, DIM, DevVec, BaseTree>::UpdateRefinement(DataView<const Real, 
     for (const auto& name : names) {
       DevVec<char>& raw = this->NodeData_(name);
       sctl::Vector<Long>& cnt = this->NodeCnt_(name);
-      const Long nitem = sctl::omp_par::reduce(cnt.begin(), cnt.Dim());
-      const Long w = detail::globalDof((Long)raw.size(), nitem, comm);  // bytes per item
+      const Long w = pt_data_.at(name).dof * (Long)sizeof(Real);  // bytes per item
       // A Broadcast may have filled the ghost slots; the re-cut reads the owned stretch out of the
       // buffer where it lies and leaves `raw` holding only what it produced. The keys are globally
       // sorted, so their re-cut moves the payload the same way their block sizes do.

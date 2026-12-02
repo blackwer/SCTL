@@ -153,7 +153,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
 
   /**
    * Add named data without values: `cnt[i] * dof` unwritten elements for node i, to be filled in
-   * place through the view `GetData` fills. No data moves; the ranks only agree on `dof`. An
+   * place through the view `GetData` fills. No data moves; every rank gives the same `dof`. An
    * existing set of the name is replaced, reusing its storage when the new size fits.
    *
    * @note Collective; must be called from all processes.
@@ -273,8 +273,8 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   /** The view behind both `GetData` overloads; `VT` may be const. */
   template <class VT> void dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const;
 
-  /** Storage for a new data set of `bytes`, with its per-node counts; both `AddData` overloads end here. */
-  void addData_(const std::string& name, Long bytes, const sctl::Vector<Long>& cnt);
+  /** Storage for a new data set of `width` bytes per item, with its per-node counts; both `AddData` overloads end here. */
+  void addData_(const std::string& name, Long width, const sctl::Vector<Long>& cnt);
 
   sctl::Vector<Morton<DIM>> mins_;
   DevVec<Morton<DIM>> node_mid_;
@@ -297,6 +297,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
 
   std::map<std::string, DevVec<char>> node_data_;  ///< payload, type-erased to bytes
   std::map<std::string, sctl::Vector<Long>> node_cnt_;
+  std::map<std::string, Long> node_width_;  ///< bytes per item, as the set was added: an empty rank cannot divide for it
 
   Comm comm_;
 };
@@ -361,9 +362,13 @@ class PtTree : public BaseTree {
    *        the caller's particle order: a `DevVec<Real>`, or a view of backend memory. Reordered to
    *        match the particle group.
    *
-   * @note Collective; must be called from all processes.
+   * @note Collective; must be called from all processes. Finding `dof` takes a reduction over the
+   *       ranks, which the overload below avoids.
    */
   void AddParticleData(const std::string& data_name, const std::string& particle_name, DataView<const Real, DevVec> data);
+
+  /** As above, with `dof` given, the same on every rank; `data` holds `dof * Nlocal[particle_name]` values. */
+  void AddParticleData(const std::string& data_name, const std::string& particle_name, DataView<const Real, DevVec> data, Long dof);
 
   /**
    * Add particle data without values: `dof` unwritten values per particle of `particle_name`, in

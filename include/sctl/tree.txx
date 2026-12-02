@@ -603,28 +603,36 @@ namespace sctl {
 
     /** `dof` is a property of the data set, so every rank must give the same one. Reported here
      *  rather than where a later `global_dof` would divide by a total the ranks disagree on, which
-     *  fails on some other rank and names some other data set. */
+     *  fails on some other rank and names some other data set. Checked in debug builds only, since
+     *  the check is a collective on every call. */
     inline void assert_same_dof(const Comm& comm, Long dof, const char* who) {
+  #ifndef NDEBUG
       StaticArray<Long,2> loc{dof, -dof}, glb;
       comm.Allreduce((ConstIterator<Long>)loc, (Iterator<Long>)glb, 2, CommOp::MAX);
       SCTL_ASSERT_MSG(glb[0] == -glb[1], (std::string(who) + ": ranks disagree on dof.").c_str());
+  #else
+      SCTL_UNUSED(comm);
+      SCTL_UNUSED(dof);
+      SCTL_UNUSED(who);
+  #endif
     }
 
     /**
      * The data sets a refinement moves itself, which is every name `node_data` holds but
-     * `moved_by_derived`. Returns whether there are any, and checks the ranks agree on which.
+     * `moved_by_derived`. Returns whether there are any and, in debug builds, checks the ranks agree
+     * on which.
      *
      * That answer decides whether a rank enters the collectives that move node data, and which
      * names its per-name loop runs, so the ranks must hold the same names in the same order --
-     * which `AddData` and `DeleteData` being collective gives them. Check it rather than rely on
-     * it: a rank that disagreed would otherwise enter a collective the others do not, or reach the
-     * per-name loop with a different name, and the run would stop there with nothing said about
-     * why. Shared with `gpu_tree::GPUTree::UpdateRefinement`, which decides the same way.
+     * which `AddData` and `DeleteData` being collective gives them. A rank that disagreed would
+     * enter a collective the others do not, or reach the per-name loop with a different name, and
+     * the run would stop there with nothing said about why; the debug check reports it instead.
+     * Shared with `gpu_tree::GPUTree::UpdateRefinement`, which decides the same way.
      *
      * @param[in] node_data Name-keyed data sets; a `std::map`, so the names come out sorted on
      * every rank. Its mapped type is not read, so either library's storage serves.
      *
-     * @note Collective: one `Allreduce` of two `Long`s.
+     * @note Collective in debug builds (one `Allreduce` of two `Long`s), local otherwise.
      */
     template <class DataMap> bool assert_same_data_names(const Comm& comm, const DataMap& node_data, const std::set<std::string>& moved_by_derived, const char* who) {
       std::uint64_t hash = 0;  // unsigned: the multiply is meant to wrap, which is not defined for Long
@@ -635,12 +643,18 @@ namespace sctl {
         for (const char c : pair.first) hash = hash * 1000003 + (std::uint64_t)(unsigned char)c;
         hash = hash * 1000003 + 1;  // a separator, so {"ab","c"} and {"a","bc"} differ
       }
+  #ifndef NDEBUG
       { // one reduction: max and -min agree only when every rank hashed the same names
         const Long h = (Long)(hash >> 1);  // the top bit is dropped, so h and -h are both Long values
         StaticArray<Long,2> loc{h, -h}, glb;
         comm.Allreduce((ConstIterator<Long>)loc, (Iterator<Long>)glb, 2, CommOp::MAX);
         SCTL_ASSERT_MSG(glb[0] == -glb[1], (std::string(who) + ": ranks hold different node data; AddData and DeleteData are collective.").c_str());
       }
+  #else
+      SCTL_UNUSED(comm);
+      SCTL_UNUSED(hash);
+      SCTL_UNUSED(who);
+  #endif
       return any;
     }
 
