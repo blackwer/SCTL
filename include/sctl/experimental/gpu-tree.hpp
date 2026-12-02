@@ -232,11 +232,23 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
 
   std::set<std::string> data_moved_by_derived_;  ///< payloads a derived class moves itself after a rebuild; UpdateRefinement skips them
 
-  /** The codes and source positions of the last `UpdateRefinement`'s local sort, if `coord` is the array it sorted; handed over once. */
-  bool takeRefinementSort(DataView<const Real, DevVec> coord, DevVec<MortonCode<DIM>>& keys, DevVec<Long>& perm) {
+  /** How `UpdateRefinement` moved its particles to the partition: this rank's codes in order after the
+   *  exchange, the local sorts before (`pre`) and after (`post`) it, and its counts. On one rank there is
+   *  no exchange, so `post`, `scnt` and `rcnt` are empty. */
+  struct RefineSort {
+    DevVec<MortonCode<DIM>> keys;
+    DevVec<Long> pre, post;
+    sctl::Vector<Long> scnt, rcnt;
+  };
+
+  /** The last `UpdateRefinement`'s sort and exchange, if `coord` is the array it sorted; handed over once. */
+  bool takeRefinementSort(DataView<const Real, DevVec> coord, RefineSort& s) {
     if (!refine_coord_ || coord.data() != refine_coord_ || coord.size() != refine_coord_n_) return false;
-    keys.swap(refine_keys_);
-    perm.swap(refine_perm_);
+    s.keys.swap(refine_.keys);
+    s.pre.swap(refine_.pre);
+    s.post.swap(refine_.post);
+    s.scnt.Swap(refine_.scnt);
+    s.rcnt.Swap(refine_.rcnt);
     refine_coord_ = nullptr;
     return true;
   }
@@ -263,12 +275,13 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * linear tree slice (`(code, depth)` order, complete over the domain, coarse outside the halo),
    * `owned_range` its own [begin,end) within it, `partition` the first node of each rank (np
    * entries, caller-allocated), `node_attr` the Leaf/Ghost flags, `node_lists` the connectivity,
-   * `halo` the halo exchange the build performed. Each output pointer may be null. Collective. When
-   * all particles fit one leaf, rank 0 holds the root alone and every other rank an empty tree.
-   * `replicated`: every rank passes the same, complete particle set, so the partition is worked out
-   * locally and nothing is exchanged unless `balance21` or a halo asks for it.
+   * `halo` the halo exchange the build performed, `sort` how the particles were sorted and moved.
+   * Each output pointer may be null. Collective. When all particles fit one leaf, rank 0 holds the
+   * root alone and every other rank an empty tree. `replicated`: every rank passes the same,
+   * complete particle set, so the partition is worked out locally and nothing is exchanged unless
+   * `balance21` or a halo asks for it.
    */
-  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm, bool replicated = false);
+  static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, RefineSort* sort, bool replicated = false);
 
   /** The view behind both `GetData` overloads; `VT` may be const. */
   template <class VT> void dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const;
@@ -290,8 +303,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   NodeLists<DevVec> node_lists_;
   Long owned_begin_ = 0, owned_end_ = 0;
 
-  DevVec<MortonCode<DIM>> refine_keys_;  ///< the refinement's locally sorted codes, until a group takes them
-  DevVec<Long> refine_perm_;             ///< where each of them came from
+  RefineSort refine_;                    ///< the refinement's sort and exchange, until a group takes it
   const Real* refine_coord_ = nullptr;   ///< the coordinates they were sorted from, or null once taken
   Long refine_coord_n_ = 0;
 

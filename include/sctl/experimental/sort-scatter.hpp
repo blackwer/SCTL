@@ -65,6 +65,13 @@ class SortScatter {
   void Init(DevVec<Key> sorted_keys, DevVec<Long> perm, const Key* splitter);
 
   /**
+   * For keys the caller has sorted and exchanged: `sorted_keys` this rank's keys after the
+   * exchange, in order; `pre` and `post` the local sorts before and after it; `scnt` and `rcnt` its
+   * counts. On one rank `post`, `scnt` and `rcnt` are empty. Local.
+   */
+  void Init(DevVec<Key> sorted_keys, DevVec<Long> pre, sctl::Vector<Long> scnt, sctl::Vector<Long> rcnt, DevVec<Long> post);
+
+  /**
    * Moves the sorted keys between ranks according to new splitters. Data already in the order of SortedKeys() can be
    * moved along with detail::partitionN.
    *

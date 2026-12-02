@@ -103,7 +103,7 @@ template <template <class...> class DevVec> struct StageTimer {
 };
 
 // Which retained buffer a `PersistentBuffer` call means; no two uses may share a tag.
-enum class Buf { PtMid, PtAlt, PtPerm, BcastOut, Closure, Frontier, ClosureRecv, GhostMerge, DataRecv,
+enum class Buf { PtMid, PtAlt, PtPerm, PtPost, BcastOut, Closure, Frontier, ClosureRecv, GhostMerge, DataRecv,
                  PtSend, PtRecv, PtSortK, MigData, OldMid, SwapOut };
 
 // Functor (not lambda) so nvcc captures it across thrust kernel boundaries.
@@ -1055,8 +1055,8 @@ void determineSplitters(sctl::ScratchBuf<Type>& splitters, const DevVec<Type>& p
 
 // 2:1 balance closure rule (leaf form of Tree::UpdateRefinement's touching-neighbor rule): every
 // same-depth neighbor octant of a non-leaf node must exist, so that neighbor's parent must be
-// non-leaf too. Everything below is shared by both balance schemes: the predicates, the boundary
-// complete-tree fill the closure is seeded from.
+// non-leaf too. Below: the predicates, the boundary complete-tree fill the closure is seeded from,
+// and the leaves rebuilt from the closed non-leaf set.
 namespace detail_balance21 {
 using detail::AnchorWalkFunctor;
 using detail::WalkMode;
@@ -1138,70 +1138,10 @@ void leavesFromNonLeaf(const Policy& pol, DevVec<Morton<DIM>>& tree, const Morto
 
 }  // namespace detail_balance21
 
-
-
-// Balance for the host backend: extract the non-leaf set, close it with sctl's Balance21 (OpenMP,
-// includes its own redistribute), then rebuild the leaves. Faster than the thrust closure below on
-// host vectors and far slower on the device, hence the split by backend in buildTreeDist.
-namespace detail_balance21_host {
-using detail_balance21::NonLeafPred;
-using detail_balance21::COMPLETE_TREE_MAX;
-using detail_balance21::completeSlice;
-using detail_balance21::leavesFromNonLeaf;
-
-template <Integer DIM, template <class...> class DevVec>
-void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>>& mins, const Comm& comm, sctl::Periodicity periodicity) {
-  using NodeT = Morton<DIM>;
-  const auto pol = detail::scratch_policy<DevVec, NodeT>();
-  const Long rank = comm.Rank();
-  const Long np = comm.Size();
-  const NodeT end_target = (rank + 1 < np) ? mins[rank + 1] : NodeT{}.Next();
-  const Long Nn = (Long)tree.size();
-
-  sctl::Vector<NodeT> S;  // passed straight to Balance21 (in/out)
-  { // Balance21 builds a tree from the root, so every node's ancestors must be present: extend the
-    // slice to the whole domain, then take its non-leaf nodes. thrust's host backend is serial, so
-    // compact with OpenMP straight into S.
-    DeviceScratch<NodeT, DevVec> full(Nn + 2 * COMPLETE_TREE_MAX<DIM>);
-    const Long Nf = completeSlice<DIM, DevVec>(pol, tree, mins, rank, np, end_target, full);
-    const NonLeafPred<DIM> is_nonleaf{thrust::raw_pointer_cast(full.data()), Nf, NodeT{}.Next()};
-    const NodeT* const fp = thrust::raw_pointer_cast(full.data());
-    // A count of chunks, not threads: the second pass writes where the first pass's counts say, so
-    // the two must cut `full` the same way.
-    const Integer nchunk = (SCTL_IN_PARALLEL() ? 1 : SCTL_GET_MAX_THREADS());
-    sctl::ScratchBuf<Long> dsp(nchunk + 1);
-    dsp[0] = 0;
-    #pragma omp parallel for schedule(static) num_threads(nchunk)
-    for (Integer c = 0; c < nchunk; c++) {
-      Long cnt = 0;
-      for (Long i = Nf * c / nchunk; i < Nf * (c + 1) / nchunk; i++) cnt += is_nonleaf(i);
-      dsp[c + 1] = cnt;
-    }
-    std::inclusive_scan(dsp.begin() + 1, dsp.end(), dsp.begin() + 1);
-    S.ReInit(dsp[nchunk]);
-    #pragma omp parallel for schedule(static) num_threads(nchunk)
-    for (Integer c = 0; c < nchunk; c++) {
-      Long o = dsp[c];
-      for (Long i = Nf * c / nchunk; i < Nf * (c + 1) / nchunk; i++) if (is_nonleaf(i)) S[o++] = fp[i];
-    }
-  }
-
-  { // sctl's balance21 over the non-leaf set (host, OpenMP); it also redistributes by mins
-    sctl::tree_detail::Balance21(S, mins.begin(), comm, periodicity);
-  }
-
-  // A rank whose range holds only leaves receives no non-leaf node from Balance21: their parents
-  // have smaller codes and belong to an earlier rank. The walk reads no anchors then, and does not
-  // read the pointer.
-  leavesFromNonLeaf<DIM, DevVec>(pol, tree, (S.Dim() ? &S[0] : nullptr), S.Dim(), mins[rank], end_target);
-}
-
-}  // namespace detail_balance21_host
-
-// Balance for the device backend: everything on the device. Local closure over the sorted non-leaf set
-// (ClosureFrontier), then redistribute by `mins` and dedup (CUDA-aware MPI straight from device
-// buffers), then rebuild the leaves. Nothing crosses PCIe.
-namespace detail_balance21_gpu {
+// 2:1 balance on either backend: local closure over the sorted non-leaf set (ClosureHash, or
+// ClosureFrontier where a node's code does not fit 64 bits), then redistribute by `mins` and dedup,
+// then rebuild the leaves. On the device the data never leaves it: MPI reads the device buffers.
+namespace detail_balance21_closure {
 using detail::local_sort;
 
 // Expand one frontier node: for each distinct parent-neighbor of its 3^DIM same-depth neighbors
@@ -1452,7 +1392,7 @@ void ClosureHash(DevVec<Morton<DIM>>& S, sctl::Periodicity periodicity) {
 }
 
 
-// Whole 2:1 balance on the device: extract the non-leaf set, close it, redistribute, rebuild leaves.
+// Whole 2:1 balance: extract the non-leaf set, close it, redistribute, rebuild leaves.
 template <Integer DIM, template <class...> class DevVec>
 void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>>& mins, const Comm& comm, sctl::Periodicity periodicity) {
   using NodeT = Morton<DIM>;
@@ -1465,11 +1405,34 @@ void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DI
   { // extend the slice to the whole domain, then take its non-leaf nodes
     DeviceScratch<NodeT, DevVec> full(Nn + 2 * detail_balance21::COMPLETE_TREE_MAX<DIM>);
     const Long Nf = detail_balance21::completeSlice<DIM, DevVec>(pol, tree, mins, rank, np, end_target, full);
-    DeviceScratch<Long, DevVec> ix(Nf);
-    const Long k = thrust::copy_if(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nf), ix.begin(),
-                                   detail_balance21::NonLeafPred<DIM>{thrust::raw_pointer_cast(full.data()), Nf, NodeT{}.Next()}) - ix.begin();
-    detail::resizeDiscard(S, k);
-    thrust::gather(pol, ix.begin(), ix.begin() + k, full.begin(), S.begin());
+    const detail_balance21::NonLeafPred<DIM> is_nonleaf{thrust::raw_pointer_cast(full.data()), Nf, NodeT{}.Next()};
+    if constexpr (detail::is_device_vector_v<DevVec<NodeT>>) {
+      DeviceScratch<Long, DevVec> ix(Nf);
+      const Long k = thrust::copy_if(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nf), ix.begin(), is_nonleaf) - ix.begin();
+      detail::resizeDiscard(S, k);
+      thrust::gather(pol, ix.begin(), ix.begin() + k, full.begin(), S.begin());
+    } else {  // thrust's OMP copy_if faults when the team is smaller than asked for, so OpenMP directly
+      const NodeT* const fp = thrust::raw_pointer_cast(full.data());
+      // A count of chunks, not threads: the second pass writes where the first pass's counts say, so
+      // the two must cut `full` the same way.
+      const Integer nchunk = (SCTL_IN_PARALLEL() ? 1 : SCTL_GET_MAX_THREADS());
+      sctl::ScratchBuf<Long> dsp(nchunk + 1);
+      dsp[0] = 0;
+      #pragma omp parallel for schedule(static) num_threads(nchunk)
+      for (Integer c = 0; c < nchunk; c++) {
+        Long cnt = 0;
+        for (Long i = Nf * c / nchunk; i < Nf * (c + 1) / nchunk; i++) cnt += is_nonleaf(i);
+        dsp[c + 1] = cnt;
+      }
+      std::inclusive_scan(dsp.begin() + 1, dsp.end(), dsp.begin() + 1);
+      detail::resizeDiscard(S, dsp[nchunk]);
+      NodeT* const sp = thrust::raw_pointer_cast(S.data());
+      #pragma omp parallel for schedule(static) num_threads(nchunk)
+      for (Integer c = 0; c < nchunk; c++) {
+        Long o = dsp[c];
+        for (Long i = Nf * c / nchunk; i < Nf * (c + 1) / nchunk; i++) if (is_nonleaf(i)) sp[o++] = fp[i];
+      }
+    }
   }
   if constexpr (MortonCode<DIM>::IntKeyIsExact) ClosureHash<DIM>(S, periodicity);
   else ClosureFrontier<DIM>(S, periodicity);
@@ -1493,7 +1456,7 @@ void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DI
   detail_balance21::leavesFromNonLeaf<DIM, DevVec>(pol, tree, thrust::raw_pointer_cast(S.data()), (Long)S.size(), mins[rank], end_target);
 }
 
-}  // namespace detail_balance21_gpu
+}  // namespace detail_balance21_closure
 
 // Ghost-layer placeholders (distributed), mirroring Tree::UpdateRefinement's halo scheme: send
 // each owned node to every rank whose owned interval meets its coarse neighborhood (NbrList at
@@ -1770,12 +1733,100 @@ template <Integer DIM> struct NbrPropagateFunctor {
 
 }  // namespace detail_nodeLists
 
-// Distributed build: device sample sort (radix -> exact-rank splitters -> Alltoallv -> re-sort),
-// then a two-sided M-code halo and allgathered boundary anchors (mins). M is clamped to the
-// smallest per-rank count. Concatenated over ranks, the output matches the single-rank build.
+// The partition from a coarse count tree, after Keller, Cavelan, Cabezon, Mayer and Ciorba,
+// "Cornerstone: Octree Construction Algorithms for Scalable Particle Simulations", PASC 2023. Every
+// rank holds the same coarse leaves with their global particle counts, refined until no leaf holds
+// more than `bucket`, and cuts the leaf sequence into runs of near-equal count. Each cut is then
+// moved onto a node of the final tree, so a rank refines its range from its own particles alone.
+namespace detail_partition {
+
+/** Global particle counts of `leaves` (sorted, tiling the domain): this rank's by search in its sorted
+ *  `keys`, summed over the ranks unless every rank holds every particle. */
+template <Integer DIM, template <class...> class DevVec>
+void leafCounts(sctl::Vector<Long>& cnt, const sctl::Vector<Morton<DIM>>& leaves, const DevVec<MortonCode<DIM>>& keys, const Comm& comm, bool replicated) {
+  const Long L = leaves.Dim();
+  sctl::ScratchBuf<MortonCode<DIM>> start(L);
+  for (Long i = 0; i < L; i++) start[i] = leaves[i].mid;
+  DeviceScratch<MortonCode<DIM>, DevVec> start_d(L);
+  DeviceScratch<Long, DevVec> pos_d(L);
+  detail::hostToDevice(start.begin(), L, start_d.begin());
+  thrust::lower_bound(detail::scratch_policy<DevVec, MortonCode<DIM>>(), keys.begin(), keys.end(), start_d.begin(), start_d.end(), pos_d.begin());
+  sctl::ScratchBuf<Long> pos(L + 1), loc(L);
+  detail::deviceToHost(pos_d.data(), L, pos.begin());
+  pos[L] = (Long)keys.size();
+  for (Long i = 0; i < L; i++) loc[i] = pos[i + 1] - pos[i];
+  cnt.ReInit(L);
+  if (replicated) std::copy(loc.begin(), loc.end(), cnt.begin());
+  else comm.Allreduce(loc.begin(), cnt.begin(), L, sctl::CommOp::SUM);
+}
+
+/** Every rank's first node, `mins[1..np)`, the same on every rank; `keys` this rank's sorted codes, `M`
+ *  the leaf size, `Nglob > M` particles in all. `mins[0]`, the root, is the caller's. */
+template <Integer DIM, template <class...> class DevVec>
+void partitionFromCounts(sctl::ScratchBuf<Morton<DIM>>& mins, const DevVec<MortonCode<DIM>>& keys, Long Nglob, Long M, const Comm& comm, bool replicated) {
+  using NodeT = Morton<DIM>;
+  constexpr Long LEAVES_PER_RANK = 100;  // a cut is at most one leaf from even: a hundredth of a share
+  const Long np = comm.Size(), share = Nglob / np;
+  // At least M, so the final tree refines every coarse leaf's parent; at most a share, so each rank
+  // keeps the leaf holding its first particle of an even split.
+  const Long bucket = std::min(share, std::max(M, share / LEAVES_PER_RANK));
+
+  sctl::Vector<NodeT> leaves(1);
+  leaves[0] = NodeT{};
+  sctl::Vector<Long> cnt(1);
+  cnt[0] = Nglob;
+  for (;;) { // split each leaf over `bucket` down as many levels as its count asks, then count again
+    sctl::Vector<NodeT> next;
+    bool split = false;
+    for (Long i = 0; i < leaves.Dim(); i++) {
+      const NodeT& l = leaves[i];
+      Integer d = l.Depth();
+      for (Long c = cnt[i]; c > bucket && d < MAX_DEPTH; c = (c + (Long(1) << DIM) - 1) >> DIM) d++;
+      if (d == l.Depth()) {
+        next.PushBack(l);
+        continue;
+      }
+      split = true;
+      const NodeT end = l.Next();
+      for (NodeT m = l.DFD((uint8_t)d); m.mid < end.mid; m = NodeT(m.Next().mid, (uint8_t)d)) next.PushBack(m);
+    }
+    if (!split) break;
+    leaves.Swap(next);
+    leafCounts<DIM, DevVec>(cnt, leaves, keys, comm, replicated);
+  }
+
+  const Long L = leaves.Dim();
+  sctl::ScratchBuf<Long> before(L + 1);  // particles ahead of each leaf
+  before[0] = 0;
+  for (Long i = 0; i < L; i++) before[i + 1] = before[i] + cnt[i];
+  const auto count = [&leaves, &before](const NodeT& n) {  // particles in n, a union of leaves
+    const auto first = [&leaves](const MortonCode<DIM>& c) {
+      return std::lower_bound(leaves.begin(), leaves.end(), c, [](const NodeT& a, const MortonCode<DIM>& b) { return a.mid < b; }) - leaves.begin();
+    };
+    return before[first(n.Next().mid)] - before[first(n.mid)];
+  };
+  for (Long r = 1; r < np; r++) {
+    const Long t = r * Nglob / np;  // rank r's first particle of an even split
+    NodeT x = leaves[std::upper_bound(before.begin(), before.begin() + L + 1, t) - before.begin() - 1];  // the leaf holding it
+    // The cut must not split a leaf of the final tree. Where the leaf's parent holds at most M, the
+    // final tree does not refine it, so the cut goes to the coarsest ancestor holding at most M: a
+    // leaf of the final tree.
+    while (count(x.Ancestor(x.Depth() - 1)) <= M) x = x.Ancestor(x.Depth() - 1);
+    // The rank's first node: the coarsest one starting at the cut.
+    while (x.Depth() > 0 && !(x.Ancestor(x.Depth() - 1).mid < x.mid)) x = x.Ancestor(x.Depth() - 1);
+    mins[r] = x;
+    SCTL_ASSERT_MSG(mins[r - 1].mid < x.mid, "GPUTree::UpdateRefinement: more coincident particles than a rank's share; the partition cannot separate them");
+  }
+}
+
+}  // namespace detail_partition
+
+// Distributed build: local radix sort, the partition from a coarse count tree (detail_partition),
+// one Alltoallv to the owning ranks, re-sort. M is clamped to the per-rank share. Concatenated over
+// ranks, the output matches the single-rank build.
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, DevVec<MortonCode<DIM>>* sort_keys, DevVec<Long>* sort_perm, bool replicated) {
+void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, RefineSort* sort, bool replicated) {
 
   using MortonT = MortonCode<DIM>;
   const auto pol = detail::scratch_policy<DevVec, MortonT>();
@@ -1835,7 +1886,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     return;
   }
 
-  // Double-buffered: `pt_mid` is replaced three times below (sort, repartition, halo). Swapping with
+  // Double-buffered: `pt_mid` is replaced below by the exchange or by this rank's run. Swapping with
   // a second retained buffer recycles the storage instead of freeing it and taking a fresh block.
   DevVec<MortonT>& pt_mid = detail::PersistentBuffer<MortonT, DevVec, detail::Buf::PtMid>();
   DevVec<MortonT>& alt = detail::PersistentBuffer<MortonT, DevVec, detail::Buf::PtAlt>();
@@ -1857,108 +1908,64 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
     detail::resizeDiscard(perm, Nloc);
     thrust::sequence(pol, perm.begin(), perm.end(), Long(0));
     detail::local_sort_by_key(pol, pt_mid, perm, Nloc);
-    if (sort_keys) {
-      detail::resizeDiscard(*sort_keys, Nloc);
-      thrust::copy(pol, pt_mid.begin(), pt_mid.end(), sort_keys->begin());
+    if (sort) {
+      sort->pre.swap(perm);
+      sort->post.resize(0);
+      sort->scnt.ReInit(0);
+      sort->rcnt.ReInit(0);
     }
-    if (sort_perm) sort_perm->swap(perm);
   }
 
-  // A rank's first node, from the particle M places before its first one (`ka`) and its first (`kb`).
-  const auto firstNode = [](const MortonT& ka, const MortonT& kb) {
-    uint8_t d = ka.CommonAncestor(kb).depth;
-    if (d < MAX_DEPTH) ++d;
-    return kb.Ancestor(d);
-  };
-
-  if (replicated) { // this rank's share of the even split below, with its halo, and every rank's first node, all from the one sorted list
+  mins[0] = Morton<DIM>{};
+  if (np > 1) { // the partition, the same on every rank, then each particle to the rank owning it
     M = std::min<Long>(M, Nglob / np);
     SCTL_ASSERT_MSG(M >= 1, "GPUTree::UpdateRefinement: fewer particles than ranks; every rank needs at least one");
-    sctl::ScratchBuf<MortonT> h(Nglob);
-    detail::deviceToHost(pt_mid.data(), Nglob, h.begin());
-    mins[0] = Morton<DIM>{};
-    for (Long r = 1; r < np; r++) mins[r] = firstNode(h[r * Nglob / np - M], h[r * Nglob / np]);
-    const Long b = rank * Nglob / np - (rank > 0 ? M : 0), e = (rank + 1) * Nglob / np + (rank + 1 < np ? M : 0);
-    detail::resizeDiscard(alt, e - b);
-    thrust::copy(pol, pt_mid.begin() + b, pt_mid.begin() + e, alt.begin());
-    pt_mid.swap(alt);
-  }
-
-  #ifdef SCTL_HAVE_MPI
-  if (np > 1 && !replicated) { // distributed sort
-    sctl::ScratchBuf<MortonT> spl_h(np - 1);
-    detail_determineSplitters::determineSplitters(spl_h, pt_mid, comm, Nglob);
-    DeviceScratch<MortonT, DevVec> spl_d(np - 1);
-    detail::hostToDevice(spl_h.begin(), spl_h.end() - spl_h.begin(), spl_d.begin());
-
-    sctl::ScratchBuf<Long> scnt(np), rcnt(np);
-    const Long Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pt_mid, (Long)pt_mid.size(), spl_d, comm);
-
-    detail::exchangePooled(pol, pt_mid, Long(0), (Long)pt_mid.size(), alt, Nrecv, scnt, rcnt, comm);
-    detail::local_sort(pol, alt, Nrecv);  // np sorted segments -> one sorted block
-    pt_mid.swap(alt);
-  }
-
-  if (np > 1 && !replicated) { // M <- global_min(pt_mid.size(), M); repartition if necessary
-    Long Nloc = (Long)pt_mid.size(), Nloc_min = 0;
-    comm.Allreduce<sctl::CommOp::MIN>(sctl::Ptr2ConstItr<Long>(&Nloc, 1), sctl::Ptr2Itr<Long>(&Nloc_min, 1), 1);
-    if (Nloc_min < M) {  // repartition to an even split; received segments concatenate in global-index order, so pt_mid stays sorted
-      detail::partitionN(pol, pt_mid, Long(0), (Long)pt_mid.size(), (rank + 1) * Nglob / np - rank * Nglob / np, comm, alt);
-      Nloc_min = Nglob / np;  // smallest chunk of the even split
+    detail_partition::partitionFromCounts<DIM, DevVec>(mins, pt_mid, Nglob, M, comm, replicated);
+    if (replicated) { // every rank sorted every particle: keep this rank's run
+      SCTL_ASSERT_MSG(!sort, "GPUTree::buildTreeDist: a replicated build moves no particles to report");
+      const Long b = thrust::lower_bound(pol, pt_mid.begin(), pt_mid.end(), mins[rank].mid) - pt_mid.begin();
+      const Long e = (rank + 1 < np) ? thrust::lower_bound(pol, pt_mid.begin(), pt_mid.end(), mins[rank + 1].mid) - pt_mid.begin() : (Long)pt_mid.size();
+      detail::resizeDiscard(alt, e - b);
+      thrust::copy(pol, pt_mid.begin() + b, pt_mid.begin() + e, alt.begin());
+      pt_mid.swap(alt);
+    } else {
+      sctl::ScratchBuf<MortonT> spl_h(np - 1);
+      for (Long r = 1; r < np; r++) spl_h[r - 1] = mins[r].mid;
+      DeviceScratch<MortonT, DevVec> spl_d(np - 1);
+      detail::hostToDevice(spl_h.begin(), np - 1, spl_d.begin());
+      sctl::ScratchBuf<Long> scnt(np), rcnt(np);
+      const Long Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pt_mid, (Long)pt_mid.size(), spl_d, comm);
+      detail::exchangePooled(pol, pt_mid, Long(0), (Long)pt_mid.size(), alt, Nrecv, scnt, rcnt, comm);
+      // np sorted runs -> one sorted block, recording where each code arrived for the particle group
+      DevVec<Long>& post = sort ? sort->post : detail::PersistentBuffer<Long, DevVec, detail::Buf::PtPost>();
+      detail::resizeDiscard(post, Nrecv);
+      thrust::sequence(pol, post.begin(), post.end(), Long(0));
+      detail::local_sort_by_key(pol, alt, post, Nrecv);
+      pt_mid.swap(alt);
+      if (sort) {
+        sort->scnt.ReInit(np);
+        sort->rcnt.ReInit(np);
+        std::copy(scnt.begin(), scnt.end(), sort->scnt.begin());
+        std::copy(rcnt.begin(), rcnt.end(), sort->rcnt.begin());
+      }
     }
-
-    M = std::min<Long>(M, Nloc_min);
-    SCTL_ASSERT_MSG(M >= 1, "GPUTree::UpdateRefinement: fewer particles than ranks; every rank needs at least one");
   }
 
-  if (np > 1 && !replicated) { // halo: pt_mid <-- [M from left | pt_mid | M from right] (empty halo on domain-edge ranks)
-    const Long recv0 = (rank > 0 ? M : 0);
-    const Long recv1 = (rank < np - 1 ? M : 0);
-    // The copy and the two Sendrecvs below cover the whole buffer -- an edge rank's missing halo
-    // side has length zero -- so growing need not carry the old contents.
-    detail::resizeDiscard(alt, recv0 + (Long)pt_mid.size() + recv1);
-    thrust::copy(pol, pt_mid.begin(), pt_mid.end(), alt.begin() + recv0);
-
-    const int left  = (rank > 0      ? int(rank - 1) : MPI_PROC_NULL);
-    const int right = (rank + 1 < np ? int(rank + 1) : MPI_PROC_NULL);
-    MortonT* b = thrust::raw_pointer_cast(alt.data());
-    // Count in particles rather than bytes: M is the caller's leaf size and M * sizeof(MortonT)
-    // need not fit an int. Comm's datatype for MortonT is exactly the MortonT-sized contiguous
-    // type this wants, cached and freed with the rest at finalize.
-    SCTL_ASSERT_MSG(M <= (Long)std::numeric_limits<int>::max(), "GPUTree::UpdateRefinement: M exceeds an MPI count");
-    const MPI_Datatype dt = Comm::MPIDatatype<MortonT>();
-    const int mc = (int)M;
-    detail::gpu_runtime::DeviceSynchronize();  // the copy above is still queued; MPI reads the buffer now
-    MPI_Sendrecv(b + recv0,                     mc, dt, left,  27, b + recv0 + pt_mid.size(), mc, dt, right, 27, comm.GetMPI_Comm(), MPI_STATUS_IGNORE);
-    MPI_Sendrecv(b + recv0 + pt_mid.size() - M, mc, dt, right, 28, b,                         mc, dt, left,  28, comm.GetMPI_Comm(), MPI_STATUS_IGNORE);
-    pt_mid.swap(alt);
-  }
-  #endif  // SCTL_HAVE_MPI
-
-  if (!replicated) { // build mins
-    const Morton<DIM> A = (rank > 0) ? firstNode(MortonT(pt_mid[0]), MortonT(pt_mid[M])) : Morton<DIM>{};
-    comm.Allgather(sctl::Ptr2ConstItr<Morton<DIM>>(&A, 1), 1, mins.begin(), 1);
-  }
-
-  { // build linear tree from pt_mid
+  { // the linear tree of this rank's range, from its own particles: the range starts and ends on nodes
     const Morton<DIM> end_bnd = (rank + 1 < np) ? mins[rank + 1] : Morton<DIM>{}.Next();
-    const Long idx0 = thrust::lower_bound(pol, pt_mid.begin(), std::min(pt_mid.begin()+2*M, pt_mid.end()), mins[rank].mid) - pt_mid.begin();
-    const Long idx1 = thrust::lower_bound(pol, std::max(pt_mid.begin(), pt_mid.end()-2*M), pt_mid.end(), end_bnd.mid) - pt_mid.begin();
-
+    const Long n = (Long)pt_mid.size();
     if constexpr (detail::is_device_vector_v<DevVec<Real>>) {
       // anchor build wins for small slices, chunked for large; the choice depends only on local size.
       constexpr Long kChunkedThreshold = 128 * 1024;
-      if ((idx1 - idx0) * M < kChunkedThreshold) detail_build::buildTreeGpu<DIM>(tree, pt_mid, M, idx1 - idx0, idx0, mins[rank], end_bnd);
-      else detail_build::buildTreeGpuChunked<DIM>(tree, pt_mid, M, idx1 - idx0, idx0, mins[rank], end_bnd);
+      if (n * M < kChunkedThreshold) detail_build::buildTreeGpu<DIM>(tree, pt_mid, M, n, 0, mins[rank], end_bnd);
+      else detail_build::buildTreeGpuChunked<DIM>(tree, pt_mid, M, n, 0, mins[rank], end_bnd);
     } else {
-      detail_build::buildTreeCpuChunked<DIM>(tree, pt_mid, M, idx1 - idx0, idx0, mins[rank], end_bnd);
+      detail_build::buildTreeCpuChunked<DIM>(tree, pt_mid, M, n, 0, mins[rank], end_bnd);
     }
   }
+  if (sort) sort->keys.swap(pt_mid);
 
-  if (balance21) {  // each backend's faster closure, see the two namespaces
-    if constexpr (detail::is_device_vector_v<DevVec<Morton<DIM>>>) detail_balance21_gpu::balanceTreeDist<DIM>(tree, mins, comm, periodicity);
-    else detail_balance21_host::balanceTreeDist<DIM>(tree, mins, comm, periodicity);
-  }
+  if (balance21) detail_balance21_closure::balanceTreeDist<DIM>(tree, mins, comm, periodicity);
 
   Long owned_begin = 0, owned_end = Long(tree.size());
   detail_addGhostNodes::addGhostNodes<DIM>(tree, mins, comm, halo_size, periodicity, owned_begin, owned_end, halo);
@@ -2001,7 +2008,7 @@ GPUTree<Real, DIM, DevVec>::GPUTree(const Comm& comm, bool seed) : comm_(comm) {
   thrust::copy(h.begin(), h.end(), coord.begin());
   mins_.ReInit(np);
   Long owned[2] = {0, 0};
-  buildTreeDist(node_mid_, coord, 1, comm_, false, sctl::Periodicity::NONE, -1, owned, &mins_[0], &node_attr_, &node_lists_, &halo_, nullptr, nullptr, true);
+  buildTreeDist(node_mid_, coord, 1, comm_, false, sctl::Periodicity::NONE, -1, owned, &mins_[0], &node_attr_, &node_lists_, &halo_, nullptr, true);
   owned_begin_ = owned[0];
   owned_end_ = owned[1];
 }
@@ -2028,14 +2035,14 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
   { // rebuild
     mins_.ReInit(np);
     Long owned[2] = {0, 0};
-    refine_keys_.clear();
+    refine_.pre.clear();
     buildTreeDist(node_mid_, coord, M, comm_, balance21, periodicity, halo_size, owned,
-                  &mins_[0], &node_attr_, &node_lists_, &halo_, &refine_keys_, &refine_perm_);  // np >= 1
+                  &mins_[0], &node_attr_, &node_lists_, &halo_, &refine_);  // np >= 1
     owned_begin_ = owned[0];
     owned_end_ = owned[1];
     halo_plan_.stale = ancestor_plan_.stale = true;
     // a root-only tree sorts nothing
-    refine_coord_ = ((Long)refine_keys_.size() * DIM == coord.size() && coord.size()) ? coord.data() : nullptr;
+    refine_coord_ = ((Long)refine_.pre.size() * DIM == coord.size() && coord.size()) ? coord.data() : nullptr;
     refine_coord_n_ = coord.size();
   }
   if (!any_base) return;
@@ -2619,10 +2626,9 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticles(const std::string& name, 
   // The key is the bare MortonCode, not the Morton: every particle sits at MAX_DEPTH, so the depth
   // would only double the key and the exchange volume (NodeToCodeFunctor: why codes alone order them).
   auto& group = groups_.try_emplace(name, this->GetComm()).first->second;
-  DevVec<MortonCode<DIM>> sorted;
-  DevVec<Long> pre;
-  if (this->takeRefinementSort(coord, sorted, pre)) {
-    group.Init(std::move(sorted), std::move(pre), &partition_codes_[this->GetComm().Rank()]);
+  typename BaseTree::RefineSort s;
+  if (this->takeRefinementSort(coord, s)) {  // the refinement's exchange put these particles on their owners
+    group.Init(std::move(s.keys), std::move(s.pre), std::move(s.scnt), std::move(s.rcnt), std::move(s.post));
   } else {
     DeviceScratch<MortonCode<DIM>, DevVec> key(Nloc);
     thrust::transform(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nloc), key.begin(),

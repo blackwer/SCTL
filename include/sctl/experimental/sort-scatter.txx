@@ -134,6 +134,19 @@ void SortScatter<Key, DevVec>::Init(DevVec<Key> sorted_keys, DevVec<Long> perm, 
 }
 
 template <class Key, template <class...> class DevVec>
+void SortScatter<Key, DevVec>::Init(DevVec<Key> sorted_keys, DevVec<Long> pre, sctl::Vector<Long> scnt, sctl::Vector<Long> rcnt, DevVec<Long> post) {
+  SCTL_ASSERT_MSG(comm_.Size() == 1 || (Long)post.size() == (Long)sorted_keys.size(), "SortScatter::Init: one position per key after the exchange.");
+  keys_ = std::move(sorted_keys);
+  plan_.Reset();
+  plan_.Nloc = (Long)pre.size();
+  plan_.Nmid = plan_.Ntree = (Long)keys_.size();
+  plan_.pre = std::move(pre);
+  plan_.post = std::move(post);
+  plan_.scnt.Swap(scnt);
+  plan_.rcnt.Swap(rcnt);
+}
+
+template <class Key, template <class...> class DevVec>
 void SortScatter<Key, DevVec>::Init(DataView<const Key, DevVec> keys, const Key* splitter, const Comm& comm) {
   comm_ = comm;
   Init(keys, splitter);
