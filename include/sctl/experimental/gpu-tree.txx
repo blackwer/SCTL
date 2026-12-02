@@ -1546,7 +1546,7 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
   // count and write passes are separate blocks because `pairs` is a pool slice: its size has to be
   // known at construction, and the scan is what produces it.
   const Long Nscan = (halo_size >= 0 ? Nn : 0);
-  DeviceScratch<Long, DevVec> offsets(Nscan);
+  DeviceScratch<Long, DevVec> offsets(Nscan ? Nscan + 1 : 0);  // and the total past them
   Long npairs_tot = 0;
   if (Nscan) { // how many (dest rank, node) pairs each owned node produces
     DeviceScratch<Long, DevVec> counts(Nn);  // released before `pairs` is taken, so the pool stays LIFO
@@ -1587,7 +1587,8 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
   const Long Nsplit = thrust::lower_bound(pol, ghost.begin(), ghost.end(), mins[rank]) - ghost.begin();
 
   const NodeT* gp = thrust::raw_pointer_cast(ghost.data());
-  DeviceScratch<Long, DevVec> off_l(rank > 0 ? Nsplit + 1 : 0), off_r(rank + 1 < np ? Nrecv - Nsplit + 1 : 0);
+  // each walk's n+1 pairs, and the total past them
+  DeviceScratch<Long, DevVec> off_l(rank > 0 ? Nsplit + 2 : 0), off_r(rank + 1 < np ? Nrecv - Nsplit + 2 : 0);
   const Long L = (rank > 0) ? detail::anchorWalkCount<DIM, DevVec>(off_l, gp, Nsplit, NodeT{}, mins[rank]) : 0;
   const Long R = (rank + 1 < np) ? detail::anchorWalkCount<DIM, DevVec>(off_r, gp + Nsplit, Nrecv - Nsplit, mins[rank + 1], NodeT{}.Next()) : 0;
   DeviceScratch<NodeT, DevVec> left(L), right(R);
