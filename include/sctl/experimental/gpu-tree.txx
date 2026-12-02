@@ -1239,6 +1239,28 @@ template <Integer DIM, sctl::Periodicity PER> struct ParentNbrSearch {
   }
 };
 
+// Distinct parent-neighbors per child slot, from sctl's nbr_path table: `pc[i]` of them for child slot `i`, listed
+// in `pl[i * 3^DIM, ...)`.
+template <Integer DIM, template <class...> class DevVec>
+void parentNbrTables(DeviceScratch<Integer, DevVec>& pl_d, DeviceScratch<Integer, DevVec>& pc_d) {
+  constexpr Integer K = sctl::pow<DIM, Integer>(3);
+  constexpr Integer MAX_CHILD = (1u << DIM);
+  sctl::ScratchBuf<Integer> pl(MAX_CHILD * K), pc(MAX_CHILD);
+  for (Integer i = 0; i < MAX_CHILD * K; i++) pl[i] = 0;
+  for (Integer i = 0; i < MAX_CHILD; i++) pc[i] = 0;
+  const auto& tbl = sctl::tree_detail::nbr_path_table<DIM>();
+  for (Integer i = 0; i < MAX_CHILD; i++) {
+    for (Integer k = 0; k < K; k++) {
+      const Integer v = tbl[i][k].p_nbr;
+      bool seen = false;
+      for (Integer j = 0; j < pc[i]; j++) seen |= (pl[i * K + j] == v);
+      if (!seen) pl[i * K + pc[i]++] = v;
+    }
+  }
+  detail::hostToDevice(pl.begin(), pl.end() - pl.begin(), pl_d.begin());
+  detail::hostToDevice(pc.begin(), pc.end() - pc.begin(), pc_d.begin());
+}
+
 // Expand only the nodes added in the previous round, looking their parent-neighbors up in the
 // non-leaf set.
 template <Integer DIM, template <class...> class DevVec>
@@ -1248,22 +1270,7 @@ void ClosureFrontier(DevVec<Morton<DIM>>& S, sctl::Periodicity periodicity) {
   constexpr Integer MAX_CHILD = (1u << DIM);
   const auto pol = detail::scratch_policy<DevVec, NodeT>();
   DeviceScratch<Integer, DevVec> pl_d(MAX_CHILD * K), pc_d(MAX_CHILD);
-  { // distinct parent-neighbors per child slot, from sctl's nbr_path table
-    sctl::ScratchBuf<Integer> pl(MAX_CHILD * K), pc(MAX_CHILD);
-    for (Integer i = 0; i < MAX_CHILD * K; i++) pl[i] = 0;
-    for (Integer i = 0; i < MAX_CHILD; i++) pc[i] = 0;
-    const auto& tbl = sctl::tree_detail::nbr_path_table<DIM>();
-    for (Integer i = 0; i < MAX_CHILD; i++) {
-      for (Integer k = 0; k < K; k++) {
-        const Integer v = tbl[i][k].p_nbr;
-        bool seen = false;
-        for (Integer j = 0; j < pc[i]; j++) seen |= (pl[i * K + j] == v);
-        if (!seen) pl[i * K + pc[i]++] = v;
-      }
-    }
-    detail::hostToDevice(pl.begin(), pl.end() - pl.begin(), pl_d.begin());
-    detail::hostToDevice(pc.begin(), pc.end() - pc.begin(), pc_d.begin());
-  }
+  parentNbrTables<DIM>(pl_d, pc_d);
 
   // Per-round buffers come from the scratch pool: `buf`, `add` (at most MAX_CHILD per frontier
   // node) and the merge target. `F` and `S` outlive a round, so they grow geometrically.
@@ -1322,6 +1329,125 @@ void ClosureFrontier(DevVec<Morton<DIM>>& S, sctl::Periodicity periodicity) {
 }
 
 
+// A node's key in the closure's hash set: its code shifted down to its own depth, under a marker bit at DIM*depth,
+// so no two nodes share one. It fits a word when the code does (MortonCode::IntKeyIsExact).
+template <Integer DIM> SCTL_GPU_HD std::uint64_t nodeKey(const Morton<DIM>& m) {
+  const Integer d = m.Depth();
+  return (m.mid.GetIntKey() >> (DIM * (MAX_DEPTH - d))) | (std::uint64_t(1) << (DIM * d));
+}
+
+constexpr unsigned long long EMPTY_KEY = ~0ULL;  // above every node key
+
+SCTL_GPU_HD inline unsigned long long casU64(unsigned long long* p, unsigned long long expected, unsigned long long desired) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return atomicCAS(p, expected, desired);
+#else
+  __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  return expected;
+#endif
+}
+
+SCTL_GPU_HD inline unsigned long long addU64(unsigned long long* p, unsigned long long v) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return atomicAdd(p, v);
+#else
+  return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+#endif
+}
+
+// Puts `key` in the table (open addressing, linear probing, never more than half full); true if it was absent.
+SCTL_GPU_HD inline bool hashInsert(unsigned long long* table, std::uint64_t mask, unsigned long long key) {
+  const std::uint64_t h = key * 0x9e3779b97f4a7c15ULL;
+  for (std::uint64_t i = (h ^ (h >> 29)) & mask;; i = (i + 1) & mask) {
+    const unsigned long long prev = casU64(table + i, EMPTY_KEY, key);
+    if (prev == EMPTY_KEY) return true;
+    if (prev == key) return false;
+  }
+}
+
+template <Integer DIM> struct HashInsertAll {
+  const Morton<DIM>* S;
+  unsigned long long* table;
+  std::uint64_t mask;
+  SCTL_GPU_HD void operator()(Long i) const { hashInsert(table, mask, nodeKey(S[i])); }
+};
+
+// ParentNbrSearch against the hash set: a parent-neighbor of a frontier node that the set lacks goes into it and
+// onto the end of `all`, which holds the set's nodes in the order they went in. The frontier is all[base, ...),
+// below where the new nodes land.
+template <Integer DIM, sctl::Periodicity PER> struct ParentNbrInsert {
+  static constexpr Integer MAX_CHILD = (1u << DIM);
+  static constexpr Integer K = sctl::pow<DIM, Integer>(3);
+  Morton<DIM>* all;
+  Long base;
+  const Integer* p_nbr_lst;
+  const Integer* p_nbr_cnt;
+  unsigned long long* table;
+  std::uint64_t mask;
+  unsigned long long* count;  // nodes in `all`
+
+  // One thread per (frontier node, slot).
+  SCTL_GPU_HD void operator()(Long e) const {
+    const Morton<DIM> s = all[base + e / MAX_CHILD];
+    const Integer j = (Integer)(e % MAX_CHILD);
+    const Integer d = s.Depth();
+    const Integer p2n = s.Path2Node();
+    if (!d || j >= p_nbr_cnt[p2n]) return;
+    const Morton<DIM> p = s.Ancestor((uint8_t)(d - 1));
+    const Morton<DIM> q = p.template NbrList<PER>((uint8_t)(d - 1))[p_nbr_lst[p2n * K + j]];
+    if (q.Depth() == Morton<DIM>::INVALID_DEPTH || !hashInsert(table, mask, nodeKey(q))) return;
+    all[addU64(count, 1)] = q;
+  }
+};
+
+// ClosureFrontier with a hash set of node keys for the membership tests: it also deduplicates what a round adds, so
+// a round is one kernel and one count read back, and the set is sorted once at the end.
+template <Integer DIM, template <class...> class DevVec>
+void ClosureHash(DevVec<Morton<DIM>>& S, sctl::Periodicity periodicity) {
+  using NodeT = Morton<DIM>;
+  constexpr Integer K = sctl::pow<DIM, Integer>(3);
+  constexpr Integer MAX_CHILD = (1u << DIM);
+  const auto pol = detail::scratch_policy<DevVec, NodeT>();
+  DeviceScratch<Integer, DevVec> pl_d(MAX_CHILD * K), pc_d(MAX_CHILD);
+  parentNbrTables<DIM>(pl_d, pc_d);
+
+  Long n = (Long)S.size(), base = 0;
+  DevVec<unsigned long long> table;
+  DeviceScratch<unsigned long long, DevVec> count(1);
+  const unsigned long long n0 = (unsigned long long)n;
+  detail::hostToDevice(&n0, 1, count.begin());
+  bool settled = false;
+  for (Integer round = 0; round < 4 * MAX_DEPTH; round++) {
+    const Long nf = n - base;
+    if (!nf) {
+      settled = true;
+      break;
+    }
+    const Long need = n + nf * MAX_CHILD;
+    if (2 * need > (Long)table.size()) {  // at most half full, so a probe always ends
+      Long cap = 1024;
+      while (cap < 4 * need) cap *= 2;
+      detail::resizeDiscard(table, cap);
+      thrust::fill(pol, table.begin(), table.end(), EMPTY_KEY);
+      thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), n, HashInsertAll<DIM>{thrust::raw_pointer_cast(S.data()), thrust::raw_pointer_cast(table.data()), (std::uint64_t)(cap - 1)});
+    }
+    if ((Long)S.size() < need) S.resize(need);  // keeps the nodes already there
+    detail::dispatchPeriodicity<DIM>(periodicity, [&pol, &S, base, nf, &pl_d, &pc_d, &table, &count](auto per_c) {
+      thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nf * MAX_CHILD, ParentNbrInsert<DIM, decltype(per_c)::value>{
+          thrust::raw_pointer_cast(S.data()), base, thrust::raw_pointer_cast(pl_d.data()), thrust::raw_pointer_cast(pc_d.data()),
+          thrust::raw_pointer_cast(table.data()), (std::uint64_t)(table.size() - 1), thrust::raw_pointer_cast(count.data())});
+    });
+    unsigned long long n_new = 0;
+    thrust::copy(count.begin(), count.end(), &n_new);
+    base = n;
+    n = (Long)n_new;
+  }
+  SCTL_ASSERT_MSG(settled, "ClosureHash: the 2:1 closure did not settle within the rounds allowed");
+  S.resize(n);
+  local_sort(pol, S, n);
+}
+
+
 // Whole 2:1 balance on the device: extract the non-leaf set, close it, redistribute, rebuild leaves.
 template <Integer DIM, template <class...> class DevVec>
 void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>>& mins, const Comm& comm, sctl::Periodicity periodicity) {
@@ -1341,7 +1467,8 @@ void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DI
     detail::resizeDiscard(S, k);
     thrust::gather(pol, ix.begin(), ix.begin() + k, full.begin(), S.begin());
   }
-  ClosureFrontier<DIM>(S, periodicity);
+  if constexpr (MortonCode<DIM>::IntKeyIsExact) ClosureHash<DIM>(S, periodicity);
+  else ClosureFrontier<DIM>(S, periodicity);
   #ifdef SCTL_HAVE_MPI
   if (np > 1) { // redistribute so rank r keeps [mins[r], mins[r+1]); device buffers go straight into MPI (CUDA-aware)
     sctl::ScratchBuf<Long> scnt(np), rcnt(np);
