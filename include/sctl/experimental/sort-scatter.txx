@@ -6,7 +6,7 @@
 #define _SCTL_EXPERIMENTAL_SORT_SCATTER_TXX_
 
 // Included by gpu-tree.txx after its `detail` helpers (scratch_policy, local_sort_by_key,
-// splitCounts, alltoallv, PersistentBuffer), which this file uses.
+// splitCounts, alltoallv, localMove, exchange, PersistentBuffer), which this file uses.
 
 #include <utility>
 #include <thrust/copy.h>
@@ -21,18 +21,6 @@
 namespace gpu_tree {
 
 namespace detail_sortScatter {
-
-// One thread per value, `n * dof` of them, so a key's block is read contiguously.
-template <class T> struct GatherDofFunctor {
-  const T* src;
-  const Long* idx;
-  T* dst;
-  Long dof;
-  SCTL_GPU_HD void operator()(Long e) const {
-    const Long i = e / dof, k = e - i * dof;
-    dst[e] = src[idx[i] * dof + k];
-  }
-};
 
 /** `inv[m[i]] = i`. The only scattered write in the scheme, and it moves one index per key. */
 struct InvertFunctor {
@@ -49,26 +37,8 @@ void buildInverse(const Policy& pol, const DevVec<Long>& m, DevVec<Long>& inv, L
 }
 
 using detail::resizeDiscard;  // sizing a retained buffer for output it is about to be given
-
-/** One local stage: `dst[e] = src[map[e/dof]*dof + e%dof]` over `n*dof` values. */
-template <template <class...> class DevVec, class T, class Policy>
-void localMove(const Policy& pol, const T* src, T* dst, const DevVec<Long>& map, Long n, Long dof) {
-  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), n * dof, GatherDofFunctor<T>{
-      src, thrust::raw_pointer_cast(map.data()), dst, dof});
-}
-
-/** One exchange stage, between raw buffers, with the per-rank counts scaled by `dof`. */
-template <template <class...> class DevVec, class T, class Policy>
-void exchange(const Policy& pol, const T* src, T* dst,
-              const sctl::Vector<Long>& scnt, const sctl::Vector<Long>& rcnt, Long dof, const Comm& comm) {
-  const Long np = comm.Size();
-  sctl::ScratchBuf<Long> sc(np), rc(np);
-  for (Long r = 0; r < np; r++) {
-    sc[r] = scnt[r] * dof;
-    rc[r] = rcnt[r] * dof;
-  }
-  detail::alltoallv<DevVec>(pol, src, dst, sc, rc, (Long)sizeof(T), comm);
-}
+using detail::localMove;      // a local stage
+using detail::exchange;       // an exchange stage
 
 /** Every rank's splitter, into `spl`: each rank's `splitter` (np values), or with null on every rank, the np-1 cuts for
  *  near-equal counts of the sorted `keys` (determineSplitters). */

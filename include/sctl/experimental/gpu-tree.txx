@@ -344,6 +344,37 @@ void alltoallv(const Policy& pol, const void* sbuf, void* rbuf, const sctl::Scra
   else alltoallvHost(sbuf, rbuf, scnt, rcnt, esz, comm);
 }
 
+// One thread per value, `n * dof` of them, so each block is read contiguously.
+template <class T> struct GatherDofFunctor {
+  const T* src;
+  const Long* idx;
+  T* dst;
+  Long dof;
+  SCTL_GPU_HD void operator()(Long e) const {
+    const Long i = e / dof, k = e - i * dof;
+    dst[e] = src[idx[i] * dof + k];
+  }
+};
+
+/** `dst[e] = src[map[e/dof]*dof + e%dof]` over `n*dof` values: blocks of `dof` values gathered through `map`. */
+template <template <class...> class DevVec, class T, class Policy>
+void localMove(const Policy& pol, const T* src, T* dst, const DevVec<Long>& map, Long n, Long dof) {
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), n * dof, GatherDofFunctor<T>{
+      src, thrust::raw_pointer_cast(map.data()), dst, dof});
+}
+
+/** Alltoallv between raw buffers of blocks of `dof` values, with the per-rank counts in blocks. */
+template <template <class...> class DevVec, class T, class Policy, class Counts>
+void exchange(const Policy& pol, const T* src, T* dst, const Counts& scnt, const Counts& rcnt, Long dof, const Comm& comm) {
+  const Long np = comm.Size();
+  sctl::ScratchBuf<Long> sc(np), rc(np);
+  for (Long r = 0; r < np; r++) {
+    sc[r] = scnt[r] * dof;
+    rc[r] = rcnt[r] * dof;
+  }
+  alltoallv<DevVec>(pol, src, dst, sc, rc, (Long)sizeof(T), comm);
+}
+
 
 // Exchange staged through pooled scratch: MPI sees the same registered addresses on every call, at
 // the price of a copy in and a copy out.
@@ -1886,26 +1917,24 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
   // a second retained buffer recycles the storage instead of freeing it and taking a fresh block.
   DevVec<MortonT>& pt_mid = detail::PersistentBuffer<MortonT, DevVec, detail::Buf::PtMid>();
   DevVec<MortonT>& alt = detail::PersistentBuffer<MortonT, DevVec, detail::Buf::PtAlt>();
-  detail::resizeDiscard(pt_mid, (Long)coord.size()/DIM);
+  const Long Nloc = (Long)coord.size() / DIM;
+  const Real* const cp = thrust::raw_pointer_cast(coord.data());
+  detail::resizeDiscard(pt_mid, Nloc);
+  // The codes sorted with their source positions, kept for a particle group over the same
+  // coordinates (PtTree::AddParticles).
+  DevVec<Long>& pre = sort ? sort->pre : detail::PersistentBuffer<Long, DevVec, detail::Buf::PtPerm>();
   { // Encode coords -> Morton, then local sort (device radix / host omp_par).
-    const Long Nloc = (Long)pt_mid.size();
     if constexpr (detail::is_device_vector_v<DevVec<Real>>) {
-      detail::MakeMortonFunctor<Real, DIM> enc{thrust::raw_pointer_cast(coord.data())};
-      thrust::transform(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nloc), pt_mid.begin(), enc);
+      thrust::transform(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nloc), pt_mid.begin(), detail::MakeMortonFunctor<Real, DIM>{cp});
     } else {
-      const Real* cp = thrust::raw_pointer_cast(coord.data());
       MortonT* mp = thrust::raw_pointer_cast(pt_mid.data());
       #pragma omp parallel for schedule(static)
       for (Long i = 0; i < Nloc; ++i) mp[i] = MortonT(cp + i * DIM);
     }
-    // The codes sorted with their source positions, kept for a particle group over the same
-    // coordinates (PtTree::AddParticles).
-    DevVec<Long>& perm = detail::PersistentBuffer<Long, DevVec, detail::Buf::PtPerm>();
-    detail::resizeDiscard(perm, Nloc);
-    thrust::sequence(pol, perm.begin(), perm.end(), Long(0));
-    detail::local_sort_by_key(pol, pt_mid, perm, Nloc);
+    detail::resizeDiscard(pre, Nloc);
+    thrust::sequence(pol, pre.begin(), pre.end(), Long(0));
+    detail::local_sort_by_key(pol, pt_mid, pre, Nloc);
     if (sort) {
-      sort->pre.swap(perm);
       sort->post.resize(0);
       sort->scnt.ReInit(0);
       sort->rcnt.ReInit(0);
@@ -1931,7 +1960,14 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
       detail::hostToDevice(spl_h.begin(), np - 1, spl_d.begin());
       sctl::ScratchBuf<Long> scnt(np), rcnt(np);
       const Long Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pt_mid, (Long)pt_mid.size(), spl_d, comm);
-      detail::exchangePooled(pol, pt_mid, Long(0), (Long)pt_mid.size(), alt, Nrecv, scnt, rcnt, comm);
+      // The coordinates cross the network, not the codes: the codes are recomputed on arrival, and the
+      // particle group takes its coordinates from `sort`, so each particle crosses once.
+      DeviceScratch<Real, DevVec> xs(Nloc * DIM), xr(Nrecv * DIM);
+      Real* const xrp = thrust::raw_pointer_cast(xr.data());
+      detail::localMove<DevVec>(pol, cp, thrust::raw_pointer_cast(xs.data()), pre, Nloc, Long(DIM));
+      detail::exchange<DevVec>(pol, thrust::raw_pointer_cast(xs.data()), xrp, scnt, rcnt, Long(DIM), comm);
+      detail::resizeDiscard(alt, Nrecv);
+      thrust::transform(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nrecv), alt.begin(), detail::MakeMortonFunctor<Real, DIM>{xrp});
       // np sorted runs -> one sorted block, recording where each code arrived for the particle group
       DevVec<Long>& post = sort ? sort->post : detail::PersistentBuffer<Long, DevVec, detail::Buf::PtPost>();
       detail::resizeDiscard(post, Nrecv);
@@ -1943,8 +1979,13 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
         sort->rcnt.ReInit(np);
         std::copy(scnt.begin(), scnt.end(), sort->scnt.begin());
         std::copy(rcnt.begin(), rcnt.end(), sort->rcnt.begin());
+        detail::resizeDiscard(sort->coord, Nrecv * DIM * (Long)sizeof(Real));
+        detail::localMove<DevVec>(pol, xrp, (Real*)thrust::raw_pointer_cast(sort->coord.data()), post, Nrecv, Long(DIM));
       }
     }
+  } else if (sort) {  // one rank: the local sort alone puts the coordinates in node order
+    detail::resizeDiscard(sort->coord, Nloc * DIM * (Long)sizeof(Real));
+    detail::localMove<DevVec>(pol, cp, (Real*)thrust::raw_pointer_cast(sort->coord.data()), pre, Nloc, Long(DIM));
   }
 
   { // the linear tree of this rank's range, from its own particles: the range starts and ends on nodes
@@ -2619,7 +2660,8 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticles(const std::string& name, 
   // would only double the key and the exchange volume (NodeToCodeFunctor: why codes alone order them).
   auto& group = groups_.try_emplace(name, this->GetComm()).first->second;
   typename BaseTree::RefineSort s;
-  if (this->takeRefinementSort(coord, s)) {  // the refinement's exchange put these particles on their owners
+  const bool refined = this->takeRefinementSort(coord, s);  // the refinement's exchange put these particles on their owners
+  if (refined) {
     group.Init(std::move(s.keys), std::move(s.pre), std::move(s.scnt), std::move(s.rcnt), std::move(s.post));
   } else {
     DeviceScratch<MortonCode<DIM>, DevVec> key(Nloc);
@@ -2634,7 +2676,13 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticles(const std::string& name, 
       kv.second.dof = 0;
     }
   }
-  AddParticleData(name, name, coord, DIM);
+  if (refined) {  // the refinement brought the coordinates in node order, and the counts, from the group's own keys, cover exactly them
+    AddParticleData(name, name, Long(DIM));
+    SCTL_ASSERT(this->NodeData_(name).size() == s.coord.size());
+    this->NodeData_(name).swap(s.coord);
+  } else {
+    AddParticleData(name, name, coord, DIM);
+  }
   prof.toc();
 }
 

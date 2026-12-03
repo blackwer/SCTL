@@ -479,7 +479,7 @@ template <class Real, Integer DIM, template <class...> class DevVec> Long test_v
       st.GetData(vu, c2, "u");
       std::copy(vf.begin(), vf.end(), vu.begin());
     }
-    check("particle data round-trips (two groups, one set filled through the view)", round_trip("f", f) + round_trip("g", g) + round_trip("u", f) + particle_total());
+    check("particle data round-trips (two groups, one set filled through the view)", round_trip("pt", x) + round_trip("f", f) + round_trip("g", g) + round_trip("u", f) + particle_total());
     { // the same through views into caller storage
       gt.AddParticles("pv", gpu_tree::DataView<const Real, DevVec>(xd));
       gt.AddParticleData("fv", "pv", gpu_tree::DataView<const Real, DevVec>(fd));

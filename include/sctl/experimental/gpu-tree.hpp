@@ -233,10 +233,12 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   std::set<std::string> data_moved_by_derived_;  ///< payloads a derived class moves itself after a rebuild; UpdateRefinement skips them
 
   /** How `UpdateRefinement` moved its particles to the partition: this rank's codes in order after the
-   *  exchange, the local sorts before (`pre`) and after (`post`) it, and its counts. On one rank there is
-   *  no exchange, so `post`, `scnt` and `rcnt` are empty. */
+   *  exchange and their coordinates (`DIM` Reals each, as bytes) in the same order, the local sorts
+   *  before (`pre`) and after (`post`) it, and its counts. On one rank there is no exchange, so `post`,
+   *  `scnt` and `rcnt` are empty. */
   struct RefineSort {
     DevVec<MortonCode<DIM>> keys;
+    DevVec<char> coord;
     DevVec<Long> pre, post;
     sctl::Vector<Long> scnt, rcnt;
   };
@@ -245,6 +247,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   bool takeRefinementSort(DataView<const Real, DevVec> coord, RefineSort& s) {
     if (!refine_coord_ || coord.data() != refine_coord_ || coord.size() != refine_coord_n_) return false;
     s.keys.swap(refine_.keys);
+    s.coord.swap(refine_.coord);
     s.pre.swap(refine_.pre);
     s.post.swap(refine_.post);
     s.scnt.Swap(refine_.scnt);
@@ -275,7 +278,8 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * linear tree slice (`(code, depth)` order, complete over the domain, coarse outside the halo),
    * `owned_range` its own [begin,end) within it, `partition` the first node of each rank (np
    * entries, caller-allocated), `node_attr` the Leaf/Ghost flags, `node_lists` the connectivity,
-   * `halo` the halo exchange the build performed, `sort` how the particles were sorted and moved.
+   * `halo` the halo exchange the build performed, `sort` how the particles were sorted and moved,
+   * with their coordinates in node order.
    * Each output pointer may be null. Collective. When all particles fit one leaf, rank 0 holds the
    * root alone and every other rank an empty tree. `replicated`: every rank passes the same,
    * complete particle set, so the partition is worked out locally and nothing is exchanged unless
