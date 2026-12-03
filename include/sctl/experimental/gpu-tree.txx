@@ -543,6 +543,54 @@ template <class T> struct FindFunctor {
   }
 };
 
+// A node's key in a hash table of nodes: its code shifted down to its own depth, under a marker bit at DIM*depth,
+// so no two nodes share one. It fits a word when the code does (MortonCode::IntKeyIsExact).
+template <Integer DIM> SCTL_GPU_HD std::uint64_t nodeKey(const Morton<DIM>& m) {
+  const Integer d = m.Depth();
+  return (m.mid.GetIntKey() >> (DIM * (MAX_DEPTH - d))) | (std::uint64_t(1) << (DIM * d));
+}
+
+constexpr unsigned long long EMPTY_KEY = ~0ULL;  // above every node key
+
+SCTL_GPU_HD inline unsigned long long casU64(unsigned long long* p, unsigned long long expected, unsigned long long desired) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return atomicCAS(p, expected, desired);
+#else
+  __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  return expected;
+#endif
+}
+
+// The tables are open-addressed with linear probing, never more than half full, so a probe always ends.
+SCTL_GPU_HD inline std::uint64_t hashStart(unsigned long long key, std::uint64_t mask) {
+  const std::uint64_t h = key * 0x9e3779b97f4a7c15ULL;
+  return (h ^ (h >> 29)) & mask;
+}
+
+// Puts `key` in the set `table`; true if it was absent.
+SCTL_GPU_HD inline bool hashInsert(unsigned long long* table, std::uint64_t mask, unsigned long long key) {
+  for (std::uint64_t i = hashStart(key, mask);; i = (i + 1) & mask) {
+    const unsigned long long prev = casU64(table + i, EMPTY_KEY, key);
+    if (prev == EMPTY_KEY) return true;
+    if (prev == key) return false;
+  }
+}
+
+// A map is a set `keys` with `vals` beside it. `key` must be absent.
+SCTL_GPU_HD inline void mapInsert(unsigned long long* keys, Long* vals, std::uint64_t mask, unsigned long long key, Long val) {
+  std::uint64_t i = hashStart(key, mask);
+  while (casU64(keys + i, EMPTY_KEY, key) != EMPTY_KEY) i = (i + 1) & mask;
+  vals[i] = val;
+}
+
+// The value of `key`, or -1 if absent.
+SCTL_GPU_HD inline Long mapFind(const unsigned long long* keys, const Long* vals, std::uint64_t mask, unsigned long long key) {
+  for (std::uint64_t i = hashStart(key, mask);; i = (i + 1) & mask) {
+    if (keys[i] == key) return vals[i];
+    if (keys[i] == EMPTY_KEY) return -1;
+  }
+}
+
 enum class WalkMode { Count, Write };
 
 // DFS pre-order walk over a sorted anchor range, from start_node to end_target (exclusive); the
@@ -1414,23 +1462,9 @@ void ClosureFrontier(DevVec<Morton<DIM>>& S, sctl::Periodicity periodicity) {
 }
 
 
-// A node's key in the closure's hash set: its code shifted down to its own depth, under a marker bit at DIM*depth,
-// so no two nodes share one. It fits a word when the code does (MortonCode::IntKeyIsExact).
-template <Integer DIM> SCTL_GPU_HD std::uint64_t nodeKey(const Morton<DIM>& m) {
-  const Integer d = m.Depth();
-  return (m.mid.GetIntKey() >> (DIM * (MAX_DEPTH - d))) | (std::uint64_t(1) << (DIM * d));
-}
-
-constexpr unsigned long long EMPTY_KEY = ~0ULL;  // above every node key
-
-SCTL_GPU_HD inline unsigned long long casU64(unsigned long long* p, unsigned long long expected, unsigned long long desired) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-  return atomicCAS(p, expected, desired);
-#else
-  __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-  return expected;
-#endif
-}
+using detail::nodeKey;
+using detail::hashInsert;
+using detail::EMPTY_KEY;
 
 SCTL_GPU_HD inline unsigned long long addU64(unsigned long long* p, unsigned long long v) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -1438,16 +1472,6 @@ SCTL_GPU_HD inline unsigned long long addU64(unsigned long long* p, unsigned lon
 #else
   return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
 #endif
-}
-
-// Puts `key` in the table (open addressing, linear probing, never more than half full); true if it was absent.
-SCTL_GPU_HD inline bool hashInsert(unsigned long long* table, std::uint64_t mask, unsigned long long key) {
-  const std::uint64_t h = key * 0x9e3779b97f4a7c15ULL;
-  for (std::uint64_t i = (h ^ (h >> 29)) & mask;; i = (i + 1) & mask) {
-    const unsigned long long prev = casU64(table + i, EMPTY_KEY, key);
-    if (prev == EMPTY_KEY) return true;
-    if (prev == key) return false;
-  }
 }
 
 template <Integer DIM> struct HashInsertAll {
@@ -1783,94 +1807,51 @@ template <Integer DIM, class AttrT> struct NodeAttrFunctor {
 // Optional per-node connectivity, mirroring sctl::Tree::GetNodeLists but structure-of-arrays.
 namespace detail_nodeLists {
 
-// Connectivity in four passes, written straight into the caller's arrays. Parent and child are
-// kept in their own compact arrays -- 8 and 8*2^DIM bytes per node -- because the neighbor walk reads
-// them repeatedly and the working set is what decides whether they stay cached.
+// Connectivity in one pass, written straight into the caller's arrays: every node looks up its parent,
+// its children and its same-level neighbors by key.
 
-// Pass 1: parent index, by one exact binary search per node.
-template <Integer DIM> struct ParentPassFunctor {
+// A node's index in the node list, or -1: by its key in a hash table where the key fits a word
+// (MortonCode::IntKeyIsExact), by binary search in the sorted list where it does not.
+template <Integer DIM> struct NodeIndex {
   const Morton<DIM>* tree;
   Long n;
+  const unsigned long long* keys;
+  const Long* vals;
+  std::uint64_t mask;
+  SCTL_GPU_HD Long operator()(const Morton<DIM>& m) const {
+    if constexpr (MortonCode<DIM>::IntKeyIsExact) return detail::mapFind(keys, vals, mask, detail::nodeKey(m));
+    else return detail::FindFunctor<Morton<DIM>>{tree, n}(m);
+  }
+};
+
+template <Integer DIM> struct MapInsertAll {
+  const Morton<DIM>* tree;
+  unsigned long long* keys;
+  Long* vals;
+  std::uint64_t mask;
+  SCTL_GPU_HD void operator()(Long i) const { detail::mapInsert(keys, vals, mask, detail::nodeKey(tree[i]), i); }
+};
+
+// The periodicity is consulted by NbrList alone: a wrapped neighbor has the key of the node it wraps to.
+template <Integer DIM, sctl::Periodicity PER> struct ListsFunctor {
+  static constexpr Integer MAX_CHILD = 1 << DIM;
+  static constexpr Integer MAX_NBRS = sctl::pow<DIM, Integer>(3);
+  NodeIndex<DIM> find;
   Long* par;
-  SCTL_GPU_HD Long find(const Morton<DIM>& key) const {
-    const Long lo = detail::lowerBound(tree, Long(0), n, key);
-    return (lo < n && !(key < tree[lo])) ? lo : -1;
-  }
+  Long* ch;   // MAX_CHILD per node
+  Long* nbr;  // MAX_NBRS per node
   SCTL_GPU_HD void operator()(Long i) const {
-    const Integer d = tree[i].Depth();
-    par[i] = d ? find(tree[i].Ancestor((uint8_t)(d - 1))) : -1;
-  }
-};
-
-// Pass 2: each node writes itself into its parent's child slot. (parent, p2n) is unique: no atomics.
-template <Integer DIM> struct ChildPassFunctor {
-  static constexpr Integer MAX_CHILD = 1 << DIM;
-  const Morton<DIM>* tree;
-  const Long* par;
-  Long* ch;
-  SCTL_GPU_HD void operator()(Long i) const {
-    const Long p = par[i];
-    if (p >= 0) ch[p * MAX_CHILD + tree[i].Path2Node()] = i;
-  }
-};
-
-// Pass 3: neighbors by descent from the root, one thread per (node, neighbor slot). The device runs
-// it for every node; the host runs it for the root only and propagates level by level below. The one
-// place periodicity is consulted.
-template <Integer DIM, sctl::Periodicity PER> struct NbrDescentFunctor {
-  static constexpr Integer MAX_CHILD = 1 << DIM;
-  static constexpr Integer MAX_NBRS = sctl::pow<DIM, Integer>(3);
-  const Morton<DIM>* tree;
-  const Long* ch;
-  Long* nbr;               // MAX_NBRS per node
-  SCTL_GPU_HD void operator()(Long e) const {
-    const Long i = e / MAX_NBRS;
-    const Integer k = (Integer)(e % MAX_NBRS);
-    const Morton<DIM> X = tree[i];
+    const Morton<DIM> X = find.tree[i];
     const Integer d = X.Depth();
-    const Morton<DIM> m = X.template NbrList<PER>((uint8_t)d)[k];
-    if (m.depth == Morton<DIM>::INVALID_DEPTH) {
-      nbr[e] = -1;
-      return;
+    par[i] = d ? find(X.Ancestor((uint8_t)(d - 1))) : -1;
+    if (d < MAX_DEPTH) {
+      const auto c = X.Children();
+      for (Integer j = 0; j < MAX_CHILD; j++) ch[i * MAX_CHILD + j] = find(c[j]);
+    } else {
+      for (Integer j = 0; j < MAX_CHILD; j++) ch[i * MAX_CHILD + j] = -1;
     }
-    Long cur = 0;  // the root is at index 0
-    for (Integer l = 1; l <= d && cur >= 0; l++) cur = ch[cur * MAX_CHILD + m.Ancestor((uint8_t)l).Path2Node()];
-    nbr[e] = cur;
-  }
-};
-
-// Pass 4, one depth at a time: a node's k-th neighbor is a child of its parent's k'-th neighbor,
-// where k' and the child slot follow from the node's position bits within its parent plus the
-// offset digits of k. Two array reads per entry, instead of a root-to-depth descent of dependent
-// loads. Periodicity needs no dispatch here: a wrapped neighbor is reached through the parent's
-// wrapped row, and an out-of-domain one inherits the -1 its parent's row already carries. Reads
-// touch only depth-1 rows, writes only depth rows, so running over the whole array per level does
-// not alias.
-template <Integer DIM> struct NbrPropagateFunctor {
-  static constexpr Integer MAX_CHILD = 1 << DIM;
-  static constexpr Integer MAX_NBRS = sctl::pow<DIM, Integer>(3);
-  const Morton<DIM>* tree;
-  const Long* par;
-  const Long* ch;
-  Long* nbr;
-  Integer depth;
-  SCTL_GPU_HD void operator()(Long i) const {
-    if ((Integer)tree[i].Depth() != depth) return;
-    const Integer b = (Integer)tree[i].Path2Node();
-    const Long* pr = nbr + par[i] * MAX_NBRS;
-    Long* out = nbr + i * MAX_NBRS;
-    for (Integer k = 0; k < MAX_NBRS; k++) {
-      Integer kk = k, kp = 0, cj = 0, p3 = 1;
-      for (Integer c = 0; c < DIM; c++) {
-        const Integer t = ((b >> c) & 1) + kk % 3 - 1;  // this coord's move within the parent: -1..2
-        kk /= 3;
-        kp += ((t + 2) / 2) * p3;  // which of the parent's neighbors the target is a child of
-        cj |= (t & 1) << c;        // and which child slot -- the AND is the periodic wrap
-        p3 *= 3;
-      }
-      const Long pn = pr[kp];
-      out[k] = (pn >= 0) ? ch[pn * MAX_CHILD + cj] : Long(-1);
-    }
+    const auto nb = X.template NbrList<PER>((uint8_t)d);
+    for (Integer k = 0; k < MAX_NBRS; k++) nbr[i * MAX_NBRS + k] = (nb[k].Depth() == Morton<DIM>::INVALID_DEPTH) ? Long(-1) : find(nb[k]);
   }
 };
 
@@ -2009,18 +1990,20 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
       Long* const pp = thrust::raw_pointer_cast(node_lists->parent.data());
       Long* const cp = thrust::raw_pointer_cast(node_lists->child.data());
       Long* const nbp = thrust::raw_pointer_cast(node_lists->nbr.data());
-      thrust::fill(pol, node_lists->child.begin(), node_lists->child.end(), Long(-1));
-      thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nt, detail_nodeLists::ParentPassFunctor<DIM>{tp, Nt, pp});
-      thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nt, detail_nodeLists::ChildPassFunctor<DIM>{tp, pp, cp});
-      // Seed the root's row, then propagate level by level: two reads per entry, where a
-      // root-to-depth descent per entry is a chain of dependent loads.
-      if (Nt) detail::dispatchPeriodicity<DIM>(periodicity, [&pol, tp, cp, nbp](auto per_c) {  // the root is always index 0
-        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Long(MAX_NBRS), detail_nodeLists::NbrDescentFunctor<DIM, decltype(per_c)::value>{tp, cp, nbp});
+      Long cap = 0;  // the key table, at most half full; none where a node's key does not fit a word
+      if constexpr (MortonCode<DIM>::IntKeyIsExact) for (cap = 1; cap < 2 * Nt;) cap *= 2;
+      DeviceScratch<unsigned long long, DevVec> keys(cap);
+      DeviceScratch<Long, DevVec> vals(cap);
+      unsigned long long* const kp = thrust::raw_pointer_cast(keys.data());
+      Long* const vp = thrust::raw_pointer_cast(vals.data());
+      if constexpr (MortonCode<DIM>::IntKeyIsExact) {
+        thrust::fill(pol, keys.begin(), keys.end(), detail::EMPTY_KEY);
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nt, detail_nodeLists::MapInsertAll<DIM>{tp, kp, vp, std::uint64_t(cap - 1)});
+      }
+      const detail_nodeLists::NodeIndex<DIM> find{tp, Nt, kp, vp, std::uint64_t(cap - 1)};
+      detail::dispatchPeriodicity<DIM>(periodicity, [&pol, &find, pp, cp, nbp, Nt](auto per_c) {
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nt, detail_nodeLists::ListsFunctor<DIM, decltype(per_c)::value>{find, pp, cp, nbp});
       });
-      // every level below the root adds at least MAX_CHILD nodes
-      const Integer max_depth = (Integer)std::min<Long>(Morton<DIM>::MAX_DEPTH, (Nt - 1) / MAX_CHILD);
-      for (Integer d = 1; d <= max_depth; d++)
-        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nt, detail_nodeLists::NbrPropagateFunctor<DIM>{tp, pp, cp, nbp, d});
     }
   };
   if (Nglob <= M) {  // all particles fit one leaf: root-only tree, held by rank 0
