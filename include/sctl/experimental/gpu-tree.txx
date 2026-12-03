@@ -182,23 +182,28 @@ template <class Policy, class Vec, class IVec> void local_sort_by_key(const Poli
   }
 }
 
-// Route a sorted array to its owners. Per-rank element counts (np each) from splitting `in[0,n)` at
-// the device-resident `keys` (np keys, or np-1 splitters with the first block starting at 0), and
-// the counts coming back; returns the number of elements to be received.
+// Per-rank element counts (np each) from splitting the sorted `in[0,n)` at the device-resident `keys`
+// (np keys, or np-1 splitters with the first block starting at 0).
+template <class T, template <class...> class DevVec, class Vec>
+void sendCounts(sctl::Iterator<Long> scnt, const Vec& in, Long n, const DeviceScratch<T, DevVec>& keys, Long np) {
+  const Long nkeys = keys.size();
+  SCTL_ASSERT(nkeys == np || nkeys == np - 1);
+  sctl::ScratchBuf<Long> pos(np + 1);
+  DeviceScratch<Long, DevVec> pos_d(nkeys);
+  thrust::lower_bound(scratch_policy<DevVec, T>(), in.begin(), in.begin() + n, keys.begin(), keys.end(), pos_d.begin());
+  thrust::copy(pos_d.begin(), pos_d.end(), pos.begin() + (np - nkeys));
+  pos[0] = 0;  // `splitters[0]` is not consulted: rank 0 takes everything below the next splitter
+  pos[np] = n;
+  for (Long r = 0; r < np; r++) scnt[r] = pos[r + 1] - pos[r];
+}
+
+// Route a sorted array to its owners: the counts of `sendCounts`, and the counts coming back; returns
+// the number of elements to be received.
 template <class T, template <class...> class DevVec, class Vec>
 Long splitCounts(sctl::Iterator<Long> scnt, sctl::Iterator<Long> rcnt, const Vec& in, Long n,
                  const DeviceScratch<T, DevVec>& keys, const Comm& comm) {
-  const Long np = comm.Size(), nkeys = keys.size();
-  SCTL_ASSERT(nkeys == np || nkeys == np - 1);
-  {
-    sctl::ScratchBuf<Long> pos(np + 1);
-    DeviceScratch<Long, DevVec> pos_d(nkeys);
-    thrust::lower_bound(scratch_policy<DevVec, T>(), in.begin(), in.begin() + n, keys.begin(), keys.end(), pos_d.begin());
-    thrust::copy(pos_d.begin(), pos_d.end(), pos.begin() + (np - nkeys));
-    pos[0] = 0;  // `splitters[0]` is not consulted: rank 0 takes everything below the next splitter
-    pos[np] = n;
-    for (Long r = 0; r < np; r++) scnt[r] = pos[r + 1] - pos[r];
-  }
+  const Long np = comm.Size();
+  sendCounts(scnt, in, n, keys, np);
   comm.Alltoall(scnt, 1, rcnt, 1);
   Long nrecv = 0;
   for (Long r = 0; r < np; r++) nrecv += rcnt[r];
@@ -373,6 +378,68 @@ void exchange(const Policy& pol, const T* src, T* dst, const Counts& scnt, const
     rc[r] = rcnt[r] * dof;
   }
   alltoallv<DevVec>(pol, src, dst, sc, rc, (Long)sizeof(T), comm);
+}
+
+/**
+ * Sends `scnt[r]` elements of `esz` bytes to each rank r, from blocks in rank order in `sbuf`, and receives
+ * `nrecv` elements in all without being told from whom: each block brings its sender and size, so no
+ * exchange of counts goes first. The blocks land in rank order in `rbuf`, as an Alltoallv places them,
+ * and `rcnt` gets each rank's count. Only non-empty blocks travel, so a rank talks to the ranks it
+ * shares elements with rather than to all of them. Two calls on one communicator need a collective
+ * between them that no rank leaves before every rank has entered it, such as the Allreduce each build
+ * opens with; otherwise one call's probes could take a faster rank's messages for the next.
+ */
+template <template <class...> class DevVec, class Policy>
+void exchangeKnownTotal(const Policy& pol, const void* sbuf, const sctl::ScratchBuf<Long>& scnt, void* rbuf, Long nrecv,
+                        sctl::ScratchBuf<Long>& rcnt, Long esz, const Comm& comm) {
+  const Long np = comm.Size(), rank = comm.Rank();
+  sctl::ScratchBuf<Long> sd(np + 1), rd(np + 1);
+  sd[0] = 0;
+  std::inclusive_scan(scnt.begin(), scnt.end(), sd.begin() + 1);
+  for (Long r = 0; r < np; r++) rcnt[r] = 0;
+  rcnt[rank] = scnt[rank];
+#ifdef SCTL_HAVE_MPI
+  if constexpr (is_device_vector_v<DevVec<char>>) gpu_runtime::DeviceSynchronize();  // MPI reads the send buffer now, not after the queued work that fills it
+  constexpr int TAG = 32767;  // the largest tag MPI guarantees, apart from SCTL's own, which count up from 0
+  const MPI_Comm mc = comm.GetMPI_Comm();
+  MPI_Datatype dt;
+  MPI_Type_contiguous((int)esz, MPI_BYTE, &dt);
+  MPI_Type_commit(&dt);
+  sctl::ScratchBuf<MPI_Request> req(2 * np);
+  sctl::ScratchBuf<MPI_Message> msg(np);
+  sctl::ScratchBuf<int> src(np);
+  Long nreq = 0, nmsg = 0;
+  for (Long k = 1; k < np; k++) {
+    const Long r = (rank + k) % np;
+    if (!scnt[r]) continue;
+    SCTL_ASSERT(scnt[r] <= 2147483647);
+    MPI_Isend((const char*)sbuf + sd[r] * esz, (int)scnt[r], dt, (int)r, TAG, mc, &req[nreq++]);
+  }
+  for (Long got = scnt[rank]; got < nrecv; nmsg++) {  // each probe names a sender and its count
+    MPI_Status st;
+    int c = 0;
+    MPI_Mprobe(MPI_ANY_SOURCE, TAG, mc, &msg[nmsg], &st);
+    MPI_Get_count(&st, dt, &c);
+    src[nmsg] = st.MPI_SOURCE;
+    rcnt[st.MPI_SOURCE] = c;
+    got += c;
+  }
+#endif
+  rd[0] = 0;
+  std::inclusive_scan(rcnt.begin(), rcnt.end(), rd.begin() + 1);
+  SCTL_ASSERT(rd[np] == nrecv);
+#ifdef SCTL_HAVE_MPI
+  for (Long i = 0; i < nmsg; i++) MPI_Imrecv((char*)rbuf + rd[src[i]] * esz, (int)rcnt[src[i]], dt, &msg[i], &req[nreq++]);
+#endif
+  if (const Long n = scnt[rank] * esz) {  // self block, copied locally
+    using It = ScratchIterator<char, DevVec>;
+    const It s(const_cast<char*>((const char*)sbuf + sd[rank] * esz));
+    thrust::copy(pol, s, s + n, It((char*)rbuf + rd[rank] * esz));
+  }
+#ifdef SCTL_HAVE_MPI
+  MPI_Waitall((int)nreq, &req[0], MPI_STATUSES_IGNORE);
+  MPI_Type_free(&dt);
+#endif
 }
 
 
@@ -1788,9 +1855,10 @@ void leafCounts(sctl::Vector<Long>& cnt, const sctl::Vector<Morton<DIM>>& leaves
 }
 
 /** Every rank's first node, `mins[1..np)`, the same on every rank; `keys` this rank's sorted codes, `M`
- *  the leaf size, `Nglob > M` particles in all. `mins[0]`, the root, is the caller's. */
+ *  the leaf size, `Nglob > M` particles in all. `mins[0]`, the root, is the caller's. Returns the number
+ *  of particles in this rank's range, which the cuts, lying on leaf boundaries, give exactly. */
 template <Integer DIM, template <class...> class DevVec>
-void partitionFromCounts(sctl::ScratchBuf<Morton<DIM>>& mins, const DevVec<MortonCode<DIM>>& keys, Long Nglob, Long M, const Comm& comm, bool replicated) {
+Long partitionFromCounts(sctl::ScratchBuf<Morton<DIM>>& mins, const DevVec<MortonCode<DIM>>& keys, Long Nglob, Long M, const Comm& comm, bool replicated) {
   using NodeT = Morton<DIM>;
   constexpr Long LEAVES_PER_RANK = 100;  // a cut is at most one leaf from even: a hundredth of a share
   const Long np = comm.Size(), share = Nglob / np;
@@ -1826,10 +1894,10 @@ void partitionFromCounts(sctl::ScratchBuf<Morton<DIM>>& mins, const DevVec<Morto
   sctl::ScratchBuf<Long> before(L + 1);  // particles ahead of each leaf
   before[0] = 0;
   for (Long i = 0; i < L; i++) before[i + 1] = before[i] + cnt[i];
-  const auto count = [&leaves, &before](const NodeT& n) {  // particles in n, a union of leaves
-    const auto first = [&leaves](const MortonCode<DIM>& c) {
-      return std::lower_bound(leaves.begin(), leaves.end(), c, [](const NodeT& a, const MortonCode<DIM>& b) { return a.mid < b; }) - leaves.begin();
-    };
+  const auto first = [&leaves](const MortonCode<DIM>& c) {  // the first leaf starting at or after c
+    return std::lower_bound(leaves.begin(), leaves.end(), c, [](const NodeT& a, const MortonCode<DIM>& b) { return a.mid < b; }) - leaves.begin();
+  };
+  const auto count = [&before, &first](const NodeT& n) {  // particles in n, a union of leaves
     return before[first(n.Next().mid)] - before[first(n.mid)];
   };
   for (Long r = 1; r < np; r++) {
@@ -1844,6 +1912,8 @@ void partitionFromCounts(sctl::ScratchBuf<Morton<DIM>>& mins, const DevVec<Morto
     mins[r] = x;
     SCTL_ASSERT_MSG(mins[r - 1].mid < x.mid, "GPUTree::UpdateRefinement: more coincident particles than a rank's share; the partition cannot separate them");
   }
+  const Long rank = comm.Rank();
+  return (rank + 1 < np ? before[first(mins[rank + 1].mid)] : Nglob) - before[first(mins[rank].mid)];
 }
 
 }  // namespace detail_partition
@@ -1945,7 +2015,7 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
   if (np > 1) { // the partition, the same on every rank, then each particle to the rank owning it
     M = std::min<Long>(M, Nglob / np);
     SCTL_ASSERT_MSG(M >= 1, "GPUTree::UpdateRefinement: fewer particles than ranks; every rank needs at least one");
-    detail_partition::partitionFromCounts<DIM, DevVec>(mins, pt_mid, Nglob, M, comm, replicated);
+    const Long Nrecv = detail_partition::partitionFromCounts<DIM, DevVec>(mins, pt_mid, Nglob, M, comm, replicated);
     if (replicated) { // every rank sorted every particle: keep this rank's run
       SCTL_ASSERT_MSG(!sort, "GPUTree::buildTreeDist: a replicated build moves no particles to report");
       const Long b = thrust::lower_bound(pol, pt_mid.begin(), pt_mid.end(), mins[rank].mid) - pt_mid.begin();
@@ -1959,13 +2029,13 @@ void GPUTree<Real, DIM, DevVec>::buildTreeDist(DevVec<Morton<DIM>>& tree, DataVi
       DeviceScratch<MortonT, DevVec> spl_d(np - 1);
       detail::hostToDevice(spl_h.begin(), np - 1, spl_d.begin());
       sctl::ScratchBuf<Long> scnt(np), rcnt(np);
-      const Long Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pt_mid, (Long)pt_mid.size(), spl_d, comm);
+      detail::sendCounts(scnt.begin(), pt_mid, Nloc, spl_d, np);
       // The coordinates cross the network, not the codes: the codes are recomputed on arrival, and the
       // particle group takes its coordinates from `sort`, so each particle crosses once.
       DeviceScratch<Real, DevVec> xs(Nloc * DIM), xr(Nrecv * DIM);
       Real* const xrp = thrust::raw_pointer_cast(xr.data());
       detail::localMove<DevVec>(pol, cp, thrust::raw_pointer_cast(xs.data()), pre, Nloc, Long(DIM));
-      detail::exchange<DevVec>(pol, thrust::raw_pointer_cast(xs.data()), xrp, scnt, rcnt, Long(DIM), comm);
+      detail::exchangeKnownTotal<DevVec>(pol, thrust::raw_pointer_cast(xs.data()), scnt, xrp, Nrecv, rcnt, DIM * (Long)sizeof(Real), comm);
       detail::resizeDiscard(alt, Nrecv);
       thrust::transform(pol, thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(Nrecv), alt.begin(), detail::MakeMortonFunctor<Real, DIM>{xrp});
       // np sorted runs -> one sorted block, recording where each code arrived for the particle group
