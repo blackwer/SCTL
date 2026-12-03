@@ -380,6 +380,11 @@ void exchange(const Policy& pol, const T* src, T* dst, const Counts& scnt, const
   alltoallv<DevVec>(pol, src, dst, sc, rc, (Long)sizeof(T), comm);
 }
 
+// Tags of the tree's point-to-point messages that are received from any source: the largest tags MPI
+// guarantees, apart from SCTL's own, which count up from 0. Each exchange has its own, since a rank
+// that finishes one can start the next while a slower rank is still taking messages for the first.
+enum MsgTag : int { TAG_PARTICLES = 32767, TAG_CLOSURE_COUNTS = 32766, TAG_GHOST_COUNTS = 32765, TAG_PLAN_COUNTS = 32764 };
+
 /**
  * Sends `scnt[r]` elements of `esz` bytes to each rank r, from blocks in rank order in `sbuf`, and receives
  * `nrecv` elements in all without being told from whom: each block brings its sender and size, so no
@@ -400,7 +405,6 @@ void exchangeKnownTotal(const Policy& pol, const void* sbuf, const sctl::Scratch
   rcnt[rank] = scnt[rank];
 #ifdef SCTL_HAVE_MPI
   if constexpr (is_device_vector_v<DevVec<char>>) gpu_runtime::DeviceSynchronize();  // MPI reads the send buffer now, not after the queued work that fills it
-  constexpr int TAG = 32767;  // the largest tag MPI guarantees, apart from SCTL's own, which count up from 0
   const MPI_Comm mc = comm.GetMPI_Comm();
   MPI_Datatype dt;
   MPI_Type_contiguous((int)esz, MPI_BYTE, &dt);
@@ -413,12 +417,12 @@ void exchangeKnownTotal(const Policy& pol, const void* sbuf, const sctl::Scratch
     const Long r = (rank + k) % np;
     if (!scnt[r]) continue;
     SCTL_ASSERT(scnt[r] <= 2147483647);
-    MPI_Isend((const char*)sbuf + sd[r] * esz, (int)scnt[r], dt, (int)r, TAG, mc, &req[nreq++]);
+    MPI_Isend((const char*)sbuf + sd[r] * esz, (int)scnt[r], dt, (int)r, TAG_PARTICLES, mc, &req[nreq++]);
   }
   for (Long got = scnt[rank]; got < nrecv; nmsg++) {  // each probe names a sender and its count
     MPI_Status st;
     int c = 0;
-    MPI_Mprobe(MPI_ANY_SOURCE, TAG, mc, &msg[nmsg], &st);
+    MPI_Mprobe(MPI_ANY_SOURCE, TAG_PARTICLES, mc, &msg[nmsg], &st);
     MPI_Get_count(&st, dt, &c);
     src[nmsg] = st.MPI_SOURCE;
     rcnt[st.MPI_SOURCE] = c;
@@ -440,6 +444,50 @@ void exchangeKnownTotal(const Policy& pol, const void* sbuf, const sctl::Scratch
   MPI_Waitall((int)nreq, &req[0], MPI_STATUSES_IGNORE);
   MPI_Type_free(&dt);
 #endif
+}
+
+/**
+ * `rcnt[r]` = rank r's `scnt[this rank]`, as an Alltoall of the counts gives it, but only the non-zero
+ * counts travel, so a rank talks to its partners rather than to every rank. Returns the sum of `rcnt`.
+ * The senders are not known in advance, so this is NBX (Hoefler, Siebert, Lumsdaine, PPoPP 2010): the
+ * counts go as synchronous sends, which complete only once received; a rank whose sends have all
+ * completed enters a nonblocking barrier, and takes counts as they come until the barrier completes,
+ * when every count is in. `tag` must not be in use by another exchange that can overlap this one.
+ */
+template <class Counts>
+Long transposeCountsSparse(const Counts& scnt, Counts& rcnt, MsgTag tag, const Comm& comm) {
+  const Long np = comm.Size(), rank = comm.Rank();
+  for (Long r = 0; r < np; r++) rcnt[r] = 0;
+  rcnt[rank] = scnt[rank];
+#ifdef SCTL_HAVE_MPI
+  static_assert(std::is_same_v<Long, int64_t>);
+  const MPI_Comm mc = comm.GetMPI_Comm();
+  sctl::ScratchBuf<MPI_Request> req(np);
+  Long nreq = 0;
+  for (Long k = 1; k < np; k++) {
+    const Long r = (rank + k) % np;
+    if (scnt[r]) MPI_Issend(&scnt[r], 1, MPI_INT64_T, (int)r, tag, mc, &req[nreq++]);
+  }
+  MPI_Request barrier;
+  for (bool in_barrier = false;;) {
+    int flag = 0;
+    MPI_Status st;
+    MPI_Iprobe(MPI_ANY_SOURCE, tag, mc, &flag, &st);
+    if (flag) {
+      MPI_Recv(&rcnt[st.MPI_SOURCE], 1, MPI_INT64_T, st.MPI_SOURCE, tag, mc, MPI_STATUS_IGNORE);
+    } else if (!in_barrier) {
+      MPI_Testall((int)nreq, &req[0], &flag, MPI_STATUSES_IGNORE);
+      if (flag) MPI_Ibarrier(mc, &barrier);
+      in_barrier = flag;
+    } else {
+      MPI_Test(&barrier, &flag, MPI_STATUS_IGNORE);
+      if (flag) break;
+    }
+  }
+#endif
+  Long n = 0;
+  for (Long r = 0; r < np; r++) n += rcnt[r];
+  return n;
 }
 
 
@@ -1532,12 +1580,12 @@ void balanceTreeDist(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DI
   #ifdef SCTL_HAVE_MPI
   if (np > 1) { // redistribute so rank r keeps [mins[r], mins[r+1]); device buffers go straight into MPI (CUDA-aware)
     sctl::ScratchBuf<Long> scnt(np), rcnt(np);
-    Long Nrecv = 0;
     { // S is sorted, so each rank's block is contiguous: split at the mins
       DeviceScratch<NodeT, DevVec> mins_d(np);
       detail::hostToDevice(mins.begin(), mins.end() - mins.begin(), mins_d.begin());
-      Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), S, (Long)S.size(), mins_d, comm);
+      detail::sendCounts(scnt.begin(), S, (Long)S.size(), mins_d, np);
     }
+    const Long Nrecv = detail::transposeCountsSparse(scnt, rcnt, detail::TAG_CLOSURE_COUNTS, comm);
     DevVec<NodeT>& recv = detail::PersistentBuffer<NodeT, DevVec, detail::Buf::ClosureRecv>();
     detail::exchangePooled(pol, S, Long(0), (Long)S.size(), recv, Nrecv, scnt, rcnt, comm);
     local_sort(pol, recv, Nrecv);  // np sorted runs -> one sorted block
@@ -1671,7 +1719,8 @@ void addGhostNodes(DevVec<Morton<DIM>>& tree, const sctl::ScratchBuf<Morton<DIM>
     for (Long r = 0; r < np; r++) keys[r] = GhostPair<DIM>{r, NodeT{}};
     DeviceScratch<GhostPair<DIM>, DevVec> keys_d(np);
     detail::hostToDevice(keys.begin(), keys.end() - keys.begin(), keys_d.begin());
-    Nrecv = detail::splitCounts(scnt.begin(), rcnt.begin(), pairs, npairs, keys_d, comm);
+    detail::sendCounts(scnt.begin(), pairs, npairs, keys_d, np);
+    Nrecv = detail::transposeCountsSparse(scnt, rcnt, detail::TAG_GHOST_COUNTS, comm);
     thrust::transform(pol, pairs.begin(), pairs.begin() + npairs, send_mid.begin(), GhostPairToMid<DIM>{});
   }
   DeviceScratch<NodeT, DevVec> ghost(Nrecv);
@@ -2414,7 +2463,7 @@ void planBlocks(const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns
   plan.sncnt.ReInit(np);
   plan.rncnt.ReInit(np);
   for (Long p = 0; p < np; p++) plan.sncnt[p] = sncnt[p];
-  comm.Alltoall(plan.sncnt.begin(), 1, plan.rncnt.begin(), 1);
+  detail::transposeCountsSparse(plan.sncnt, plan.rncnt, detail::TAG_PLAN_COUNTS, comm);
   sctl::ScratchBuf<Long> sndsp(np + 1), rndsp(np + 1);
   detail::scanv(sndsp.begin(), plan.sncnt.begin(), np);
   const Long Nr = detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
