@@ -491,6 +491,23 @@ template <class Real, Integer DIM, template <class...> class DevVec> Long test_v
       check("particle data round-trips through the view overloads", bad);
       gt.DeleteParticleData("pv");
     }
+    { // the counts as kept on the device, and their sums, against the host counts; and a set added from the device counts
+      gpu_tree::DataView<const Real, DevVec> v;
+      gpu_tree::DataView<const Long, DevVec> dc;
+      sctl::Vector<Long> hc, hc2;
+      gt.GetData(v, hc, "f");
+      gt.GetData(v, dc, "f");
+      Long b = 0, e = 0, before = 0, owned = 0, total = 0;
+      gt.GetOwnedRange(b, e);
+      gt.GetItemCounts("f", before, owned, total);
+      Long bad = !equal(to_host(dc), hc) + (before != sctl::omp_par::reduce(hc.begin(), b)) +
+                 (owned != sctl::omp_par::reduce(hc.begin() + b, e - b)) + (total != sctl::omp_par::reduce(hc.begin(), hc.Dim()));
+      gt.template AddData<Real>("fd", 2, dc);
+      gt.GetData(v, hc2, "fd");
+      bad += !equal(hc2, hc) + (v.size() != 2 * total);
+      gt.DeleteData("fd");
+      check("device counts and their sums match the host counts, and a set added from them gets the same", bad);
+    }
     { // adding a group again replaces it in place; its data sets are emptied and keep their storage
       gpu_tree::DataView<Real, DevVec> gv;
       sctl::Vector<Real> sv;

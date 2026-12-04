@@ -142,7 +142,8 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * @param[in] data Contiguous data for all nodes, concatenated in node
    * order. Must satisfy `data.size() == dof * sum(cnt)` for some `dof >= 0`.
    * @param[in] cnt Number of data elements per node (length = number of tree nodes). Host-side, as
-   * in `sctl::Tree`; the payload itself stays on the device and is never copied to the host.
+   * in `sctl::Tree`; the tree keeps its own copy on the device. The payload stays on the device and is
+   * never copied to the host.
    *
    * @note Collective; must be called from all processes.
    *
@@ -163,6 +164,9 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   /** Non-owning view of a data set's storage on this backend; see `DataView`. */
   template <class T> using View = DataView<T, DevVec>;
 
+  /** `AddData` without values, with the counts in backend memory; they never pass through the host. */
+  template <class ValueType> void AddData(const std::string& name, Long dof, View<const Long> cnt);
+
   /**
    * Get node data as views of the stored buffers, as `sctl::Tree::GetData` does: `data` over the
    * payload, `cnt` over the per-node counts. Neither owns; both are valid until the set is
@@ -170,7 +174,8 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    * const view.
    *
    * @param[out] data View of the stored data for this name.
-   * @param[out] cnt View of the number of data items per node (length = number of tree nodes); not to be modified.
+   * @param[out] cnt View of the number of data items per node (length = number of tree nodes); not to be
+   * modified. The counts live on the device; this is a host copy, made on the first call after they change.
    * @param[in] name Name of the data.
    *
    * @warning `ValueType` must match the type used in the corresponding
@@ -178,6 +183,16 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    */
   template <class ValueType> void GetData(View<ValueType>& data, sctl::Vector<Long>& cnt, const std::string& name);
   template <class ValueType> void GetData(View<const ValueType>& data, sctl::Vector<Long>& cnt, const std::string& name) const;
+
+  /** `GetData` with the counts as a view of the stored device array, with the same lifetime as `data`. */
+  template <class ValueType> void GetData(View<ValueType>& data, View<const Long>& cnt, const std::string& name);
+  template <class ValueType> void GetData(View<const ValueType>& data, View<const Long>& cnt, const std::string& name) const;
+
+  /**
+   * A data set's item counts summed: over the nodes ahead of this rank's own (`GetOwnedRange`), over
+   * its own, and over all of them. Kept on the host, so no device work is involved.
+   */
+  void GetItemCounts(const std::string& name, Long& before_owned, Long& owned, Long& total) const;
 
   /**
    * Delete data from the tree nodes.
@@ -227,8 +242,24 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    */
   DevVec<char>& NodeData_(const std::string& name) { return node_data_.at(name); }
   const DevVec<char>& NodeData_(const std::string& name) const { return node_data_.at(name); }
-  sctl::Vector<Long>& NodeCnt_(const std::string& name) { return node_cnt_.at(name); }
-  const sctl::Vector<Long>& NodeCnt_(const std::string& name) const { return node_cnt_.at(name); }
+
+  /** A data set's items per node, on the device, with the sums the host needs: the items ahead of the
+   *  owned nodes, in them, and in all. `host` is a copy of `dev` for the host-count `GetData`, made on the
+   *  first call after `dev` changes. */
+  struct NodeCounts {
+    DevVec<Long> dev;
+    Long before = 0, owned = 0, total = 0;
+    mutable sctl::Vector<Long> host;
+    mutable bool host_stale = true;
+  };
+  NodeCounts& NodeCnt_(const std::string& name) { return node_cnt_.at(name); }
+  const NodeCounts& NodeCnt_(const std::string& name) const { return node_cnt_.at(name); }
+
+  /** Makes `cnt` the counts of `name`, with unwritten storage for them at `width` bytes per item. */
+  void addData_(const std::string& name, Long width, NodeCounts&& cnt);
+
+  /** Sets the sums of `cnt.dev`, by one reduction read back. */
+  void sumCounts_(NodeCounts& cnt) const;
 
   std::set<std::string> data_moved_by_derived_;  ///< payloads a derived class moves itself after a rebuild; UpdateRefinement skips them
 
@@ -287,22 +318,27 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
    */
   static void buildTreeDist(DevVec<Morton<DIM>>& tree, DataView<const Real, DevVec> coord, Long M, const Comm& comm, bool balance21, sctl::Periodicity periodicity, Integer halo_size, Long* owned_range, Morton<DIM>* partition, DevVec<NodeAttr>* node_attr, NodeLists<DevVec>* node_lists, HaloLists* halo, RefineSort* sort, bool replicated = false);
 
-  /** The view behind both `GetData` overloads; `VT` may be const. */
-  template <class VT> void dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const;
+  /** The view behind the `GetData` overloads; `VT` may be const. */
+  template <class VT> View<VT> dataView(const std::string& name) const;
 
-  /** Storage for a new data set of `width` bytes per item, with its per-node counts; both `AddData` overloads end here. */
-  void addData_(const std::string& name, Long width, const sctl::Vector<Long>& cnt);
+  /** Host counts as a data set's counts: copied to the device, with their sums. */
+  NodeCounts uploadCounts_(const sctl::Vector<Long>& cnt) const;
+
+  /** `cnt.host`, copied from the device first if `cnt.dev` changed since it was made. */
+  const sctl::Vector<Long>& hostCounts_(const NodeCounts& cnt) const;
 
   sctl::Vector<Morton<DIM>> mins_;
   DevVec<Morton<DIM>> node_mid_;
-  HaloLists halo_;
+  HaloLists halo_;  ///< also Broadcast's plan
 
-  /** For one send list: nodes sent to and received from each rank, and my index of each node sent and received (-1 if not held). */
+  /** ReduceBroadcast's plan, shaped as `HaloLists`: the shared ancestors sent to and received from each
+   *  rank, and my index of each node sent and received (-1 if not held). */
   struct BlockPlan {
-    sctl::Vector<Long> sncnt, rncnt, sidx, ridx;
+    sctl::Vector<Long> scnt, rcnt;
+    DevVec<Long> sidx, ridx;
     bool stale = true;
   };
-  BlockPlan halo_plan_, ancestor_plan_;  ///< Broadcast's halo; ReduceBroadcast's shared ancestors
+  BlockPlan ancestor_plan_;
   DevVec<NodeAttr> node_attr_;
   NodeLists<DevVec> node_lists_;
   Long owned_begin_ = 0, owned_end_ = 0;
@@ -312,7 +348,7 @@ template <class Real, Integer DIM, template <class...> class DevVec = HostVector
   Long refine_coord_n_ = 0;
 
   std::map<std::string, DevVec<char>> node_data_;  ///< payload, type-erased to bytes
-  std::map<std::string, sctl::Vector<Long>> node_cnt_;
+  std::map<std::string, NodeCounts> node_cnt_;
   std::map<std::string, Long> node_width_;  ///< bytes per item, as the set was added: an empty rank cannot divide for it
 
   Comm comm_;
@@ -458,14 +494,14 @@ class PtTree : public BaseTree {
 
  private:
 
-  /** Particles of `name` falling in each node of `GetNodeMID()`. */
-  void nodeCounts(const std::string& name, sctl::Vector<Long>& cnt) const;
+  /** Particles of `name` falling in each node of `GetNodeMID()`. They all fall in owned nodes. */
+  typename BaseTree::NodeCounts nodeCounts(const std::string& name) const;
 
-  /** A data set's stored values, per-node counts and dof. */
-  Long particleDataDof(const std::string& data_name, DataView<const Real, DevVec>& raw, sctl::Vector<Long>& cnt) const;
+  /** A data set's stored values and dof. */
+  Long particleDataDof(const std::string& data_name, DataView<const Real, DevVec>& raw) const;
 
   /** The owned values of a data set back to the group's caller order, `dof` per particle, into `out`. */
-  void scatterParticleData(const std::string& data_name, DataView<const Real, DevVec> raw, const sctl::Vector<Long>& cnt, Long dof, Real* out) const;
+  void scatterParticleData(const std::string& data_name, DataView<const Real, DevVec> raw, Long dof, Real* out) const;
 
   sctl::Vector<MortonCode<DIM>> partition_codes_;  ///< partition mins as codes: the SortScatter splitters; set with each partition
   std::map<std::string, SortScatter<MortonCode<DIM>, DevVec>> groups_;  ///< per particle group: codes in tree order, maps to/from caller order

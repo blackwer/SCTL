@@ -633,25 +633,28 @@ struct TailZero {
   SCTL_GPU_HD Long operator()(Long i) const { return i < n ? counts[i] : Long(0); }
 };
 
-// Exclusive scan of counts[0,n) into `offsets[0,n]`; `offsets[n]` is the total, which is returned.
-// `offsets` must hold n+1 entries.
-template <class Policy, template <class...> class DevVec>
-Long scanCounts(const Policy& pol, const DeviceScratch<Long, DevVec>& counts, DeviceScratch<Long, DevVec>& offsets, Long n) {
-  if (n <= 0) return 0;
+// Exclusive scan of cnt[0,n) into `off[0,n]`, with the total in `off[n]`, all left where they are.
+template <template <class...> class DevVec, class Policy>
+void scanOffsets(const Policy& pol, const Long* cnt, Long* off, Long n) {
   if constexpr (is_device_vector_v<DevVec<Long>>) {
-    const auto in = thrust::make_transform_iterator(thrust::counting_iterator<Long>(0), TailZero{thrust::raw_pointer_cast(counts.data()), n});
-    thrust::exclusive_scan(pol, in, in + n + 1, offsets.begin(), Long(0));
-    Long total = 0;
-    thrust::copy(offsets.begin() + n, offsets.begin() + n + 1, &total);
-    return total;
+    const auto in = thrust::make_transform_iterator(thrust::counting_iterator<Long>(0), TailZero{cnt, n});
+    thrust::exclusive_scan(pol, in, in + n + 1, thrust::device_pointer_cast(off), Long(0));
   } else {
     // thrust's OMP scan splits the work over the threads it asks for; a smaller team leaves the rest
     // unscanned (CCCL 3.2 to 3.6, fixed in NVIDIA/cccl#11847)
-    const Long* const cnt = thrust::raw_pointer_cast(counts.data());
-    Long* const off = thrust::raw_pointer_cast(offsets.data());
-    sctl::omp_par::scan(cnt, off, n, Long(0));
-    return off[n] = off[n - 1] + cnt[n - 1];
+    if (n) sctl::omp_par::scan(cnt, off, n, Long(0));
+    off[n] = n ? off[n - 1] + cnt[n - 1] : 0;
   }
+}
+
+// `scanOffsets` of counts[0,n) into `offsets`, which must hold n+1 entries; returns the total.
+template <class Policy, template <class...> class DevVec>
+Long scanCounts(const Policy& pol, const DeviceScratch<Long, DevVec>& counts, DeviceScratch<Long, DevVec>& offsets, Long n) {
+  if (n <= 0) return 0;
+  scanOffsets<DevVec>(pol, thrust::raw_pointer_cast(counts.data()), thrust::raw_pointer_cast(offsets.data()), n);
+  Long total = 0;
+  deviceToHost(offsets.data() + n, 1, &total);
+  return total;
 }
 
 // Turn a runtime periodicity mask into a template parameter: `f` is called with the matching mask as
@@ -2179,7 +2182,7 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
                   &mins_[0], &node_attr_, &node_lists_, &halo_, &refine_);  // np >= 1
     owned_begin_ = owned[0];
     owned_end_ = owned[1];
-    halo_plan_.stale = ancestor_plan_.stale = true;
+    ancestor_plan_.stale = true;
     // a root-only tree sorts nothing
     refine_coord_ = ((Long)refine_.pre.size() * DIM == coord.size() && coord.size()) ? coord.data() : nullptr;
     refine_coord_n_ = coord.size();
@@ -2217,32 +2220,31 @@ void GPUTree<Real, DIM, DevVec>::UpdateRefinement(DataView<const Real, DevVec> c
     const std::string& name = kv.first;
     if (!base_moved(name)) continue;
     DevVec<char>& data = kv.second;
-    sctl::Vector<Long>& cnt = node_cnt_[name];
+    NodeCounts& c = node_cnt_[name];
+    const sctl::Vector<Long>& cnt = hostCounts_(c);  // the counts move by PartitionN, on the host
 
-    sctl::ScratchBuf<Long> dsp(cnt.Dim() + 1);
-    detail::scanv(dsp.begin(), cnt.begin(), cnt.Dim());
     const Long dof = node_width_.at(name);  // bytes per item
-    const Long data_begin = dsp[old_begin], data_count = dsp[old_end] - dsp[old_begin];
+    sctl::Vector<Long> cnt_new((Long)node_mid_.size());
     Long Ndata = 0;  // items after the aggregation
     { // counts follow the nodes, then aggregate onto the new nodes
-      sctl::Vector<Long> cnt_tmp(old_end - old_begin, cnt.begin() + old_begin);  // a copy: PartitionN moves it
+      sctl::Vector<Long> cnt_tmp(old_end - old_begin, (sctl::Iterator<Long>)cnt.begin() + old_begin);  // a copy: PartitionN moves it
       if (np > 1) comm_.PartitionN(cnt_tmp, No);
-      cnt.ReInit((Long)node_mid_.size());
       #pragma omp parallel for schedule(static) reduction(+ : Ndata)
       for (Long i = 0; i < (Long)node_mid_.size(); i++) {
         Long sum = 0;
         for (Long j = range[i]; j < range[i + 1]; j++) sum += cnt_tmp[j];
-        cnt[i] = sum;
+        cnt_new[i] = sum;
         Ndata += sum;
       }
     }
     { // the payload follows the same movement, on the device
       DevVec<char>& own = detail::PersistentBuffer<char, DevVec, detail::Buf::MigData>();
-      detail::resizeDiscard(own, data_count * dof);
-      thrust::copy(pol, data.begin() + data_begin * dof, data.begin() + (data_begin + data_count) * dof, own.begin());
+      detail::resizeDiscard(own, c.owned * dof);
+      thrust::copy(pol, data.begin() + c.before * dof, data.begin() + (c.before + c.owned) * dof, own.begin());
       detail::partitionN(pol, own, Long(0), (Long)own.size(), Ndata * dof, comm_, detail::PersistentBuffer<char, DevVec, detail::Buf::DataRecv>());
       data.swap(own);
     }
+    c = uploadCounts_(cnt_new);
   }
 }
 
@@ -2250,7 +2252,7 @@ template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::AddData(const std::string& name, const DevVec<ValueType>& data, const sctl::Vector<Long>& cnt) {
   const Long dof = detail::globalDof((Long)data.size(), sctl::omp_par::reduce(cnt.begin(), cnt.Dim()), comm_);
-  addData_(name, dof * (Long)sizeof(ValueType), cnt);
+  addData_(name, dof * (Long)sizeof(ValueType), uploadCounts_(cnt));
   DevVec<char>& dst = NodeData_(name);
   using It = detail::ScratchIterator<char, DevVec>;
   const It src(const_cast<char*>((const char*)thrust::raw_pointer_cast(data.data())));
@@ -2261,38 +2263,134 @@ template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::AddData(const std::string& name, Long dof, const sctl::Vector<Long>& cnt) {
   sctl::tree_detail::assert_same_dof(comm_, dof, "GPUTree::AddData");
-  addData_(name, dof * (Long)sizeof(ValueType), cnt);
+  addData_(name, dof * (Long)sizeof(ValueType), uploadCounts_(cnt));
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
-void GPUTree<Real, DIM, DevVec>::addData_(const std::string& name, Long width, const sctl::Vector<Long>& cnt) {
-  SCTL_ASSERT_MSG(cnt.Dim() == (Long)node_mid_.size(), "GPUTree::AddData: one count per tree node.");
-  node_data_[name].resize(sctl::omp_par::reduce(cnt.begin(), cnt.Dim()) * width);
-  node_cnt_[name] = cnt;
+template <class ValueType>
+void GPUTree<Real, DIM, DevVec>::AddData(const std::string& name, Long dof, View<const Long> cnt) {
+  sctl::tree_detail::assert_same_dof(comm_, dof, "GPUTree::AddData");
+  SCTL_ASSERT_MSG(cnt.size() == (Long)node_mid_.size(), "GPUTree::AddData: one count per tree node.");
+  NodeCounts c;
+  c.dev.resize(cnt.size());
+  using It = detail::ScratchIterator<Long, DevVec>;
+  const It src(const_cast<Long*>(cnt.data()));
+  thrust::copy(detail::scratch_policy<DevVec, Long>(), src, src + cnt.size(), c.dev.begin());
+  sumCounts_(c);
+  addData_(name, dof * (Long)sizeof(ValueType), std::move(c));
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+void GPUTree<Real, DIM, DevVec>::addData_(const std::string& name, Long width, NodeCounts&& cnt) {
+  node_data_[name].resize(cnt.total * width);
+  node_cnt_[name] = std::move(cnt);
   node_width_[name] = width;
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+typename GPUTree<Real, DIM, DevVec>::NodeCounts GPUTree<Real, DIM, DevVec>::uploadCounts_(const sctl::Vector<Long>& cnt) const {
+  SCTL_ASSERT_MSG(cnt.Dim() == (Long)node_mid_.size(), "GPUTree::AddData: one count per tree node.");
+  NodeCounts c;
+  c.dev.resize(cnt.Dim());
+  detail::hostToDevice(cnt.begin(), cnt.Dim(), c.dev.data());
+  c.before = sctl::omp_par::reduce(cnt.begin(), owned_begin_);
+  c.owned = sctl::omp_par::reduce(cnt.begin() + owned_begin_, owned_end_ - owned_begin_);
+  c.total = sctl::omp_par::reduce(cnt.begin(), cnt.Dim());
+  c.host = cnt;
+  c.host_stale = false;
+  return c;
+}
+
+namespace detail {
+/** A count array summed ahead of the owned nodes, over them, and over all of them. */
+struct CountSums {
+  Long before, owned, total;
+};
+struct CountSumsPlus {
+  SCTL_GPU_HD CountSums operator()(const CountSums& a, const CountSums& b) const { return {a.before + b.before, a.owned + b.owned, a.total + b.total}; }
+};
+struct CountSplit {
+  const Long* cnt;
+  Long ob, oe;
+  SCTL_GPU_HD CountSums operator()(Long i) const { return {i < ob ? cnt[i] : 0, (ob <= i && i < oe) ? cnt[i] : 0, cnt[i]}; }
+};
+}  // namespace detail
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+void GPUTree<Real, DIM, DevVec>::sumCounts_(NodeCounts& c) const {
+  const Long n = (Long)c.dev.size();
+  const Long* const p = thrust::raw_pointer_cast(c.dev.data());
+  if constexpr (detail::is_device_vector_v<DevVec<Long>>) {
+    const detail::CountSums s = thrust::transform_reduce(detail::scratch_policy<DevVec, Long>(), thrust::counting_iterator<Long>(0), thrust::counting_iterator<Long>(n),
+                                                         detail::CountSplit{p, owned_begin_, owned_end_}, detail::CountSums{0, 0, 0}, detail::CountSumsPlus{});
+    c.before = s.before;
+    c.owned = s.owned;
+    c.total = s.total;
+  } else {  // sctl's own reductions on the host, as scanOffsets uses sctl's scan
+    c.before = sctl::omp_par::reduce(p, owned_begin_);
+    c.owned = sctl::omp_par::reduce(p + owned_begin_, owned_end_ - owned_begin_);
+    c.total = sctl::omp_par::reduce(p, n);
+  }
+  c.host_stale = true;
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+const sctl::Vector<Long>& GPUTree<Real, DIM, DevVec>::hostCounts_(const NodeCounts& c) const {
+  if (c.host_stale) {
+    c.host.ReInit((Long)c.dev.size());
+    detail::deviceToHost(c.dev.data(), (Long)c.dev.size(), c.host.begin());
+    c.host_stale = false;
+  }
+  return c.host;
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::GetData(View<ValueType>& data, sctl::Vector<Long>& cnt, const std::string& name) {
-  dataView(data, cnt, name);
+  data = dataView<ValueType>(name);
+  const sctl::Vector<Long>& h = hostCounts_(NodeCnt_(name));
+  cnt.ReInit(h.Dim(), (sctl::Iterator<Long>)h.begin(), false);
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
 template <class ValueType>
 void GPUTree<Real, DIM, DevVec>::GetData(View<const ValueType>& data, sctl::Vector<Long>& cnt, const std::string& name) const {
-  dataView(data, cnt, name);
+  data = dataView<const ValueType>(name);
+  const sctl::Vector<Long>& h = hostCounts_(NodeCnt_(name));
+  cnt.ReInit(h.Dim(), (sctl::Iterator<Long>)h.begin(), false);
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+template <class ValueType>
+void GPUTree<Real, DIM, DevVec>::GetData(View<ValueType>& data, View<const Long>& cnt, const std::string& name) {
+  data = dataView<ValueType>(name);
+  const NodeCounts& c = NodeCnt_(name);
+  cnt = View<const Long>{thrust::raw_pointer_cast(c.dev.data()), (Long)c.dev.size()};
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+template <class ValueType>
+void GPUTree<Real, DIM, DevVec>::GetData(View<const ValueType>& data, View<const Long>& cnt, const std::string& name) const {
+  data = dataView<const ValueType>(name);
+  const NodeCounts& c = NodeCnt_(name);
+  cnt = View<const Long>{thrust::raw_pointer_cast(c.dev.data()), (Long)c.dev.size()};
+}
+
+template <class Real, Integer DIM, template <class...> class DevVec>
+void GPUTree<Real, DIM, DevVec>::GetItemCounts(const std::string& name, Long& before_owned, Long& owned, Long& total) const {
+  const NodeCounts& c = NodeCnt_(name);
+  before_owned = c.before;
+  owned = c.owned;
+  total = c.total;
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec>
 template <class VT>
-void GPUTree<Real, DIM, DevVec>::dataView(View<VT>& data, sctl::Vector<Long>& cnt, const std::string& name) const {
+typename GPUTree<Real, DIM, DevVec>::template View<VT> GPUTree<Real, DIM, DevVec>::dataView(const std::string& name) const {
   const auto d = node_data_.find(name);
-  const auto c = node_cnt_.find(name);
-  SCTL_ASSERT_MSG(d != node_data_.end() && c != node_cnt_.end(), "GPUTree::GetData: unknown name.");
+  SCTL_ASSERT_MSG(d != node_data_.end(), "GPUTree::GetData: unknown name.");
   SCTL_ASSERT(d->second.size() % sizeof(VT) == 0);
-  data = View<VT>{(VT*)thrust::raw_pointer_cast(d->second.data()), (Long)d->second.size() / (Long)sizeof(VT)};
-  cnt.ReInit(c->second.Dim(), (sctl::Iterator<Long>)c->second.begin(), false);
+  return View<VT>{(VT*)thrust::raw_pointer_cast(d->second.data()), (Long)d->second.size() / (Long)sizeof(VT)};
 }
 
 
@@ -2332,34 +2430,23 @@ struct BlockBytes {
  * Copy `nb` variable-length blocks: `dst[dstoff[i]*w + j] = src[srcoff[i]*w + j]` for `j < len[i]*w`.
  * A scatter rather than a gather, so destination elements no block covers are left alone.
  *
- * Only the blocks' bounds ever reach the device. Naming each element's source and destination
- * outright would instead cost an eight-byte pair for every element moved, which is many times the
- * traffic of the copy it is arranging. Under CUDA, cub's batched memcpy spreads the blocks' bytes over
- * the device; elsewhere one thread copies each block.
+ * The bounds are in backend memory. Naming each element's source and destination outright would
+ * instead cost an eight-byte pair for every element moved, which is many times the traffic of the
+ * copy it is arranging. Under CUDA, cub's batched memcpy spreads the blocks' bytes over the device;
+ * elsewhere one thread copies each block.
  */
 template <template <class...> class DevVec, class Policy, class T>
-void blockCopy(const Policy& pol, T* dst, const T* src,
-               sctl::ConstIterator<Long> srcoff, sctl::ConstIterator<Long> dstoff, sctl::ConstIterator<Long> len, Long nb, Long w) {
+void blockCopy(const Policy& pol, T* dst, const T* src, const Long* srcoff, const Long* dstoff, const Long* len, Long nb, Long w) {
   if (nb <= 0) return;
   if constexpr (!detail::is_device_vector_v<DevVec<char>>) {
     sctl::omp_par::parallel_for(nb, [&](const Long i) { std::memcpy(dst + dstoff[i] * w, src + srcoff[i] * w, len[i] * w * sizeof(T)); }, false, nb > 256);
     return;
   }
-  // Batch the three uploads into a single buffer
-  sctl::ScratchBuf<Long> h(3 * nb);
-  std::copy(srcoff, srcoff + nb, h.begin());
-  std::copy(dstoff, dstoff + nb, h.begin() + nb);
-  std::copy(len, len + nb, h.begin() + 2 * nb);
-  DeviceScratch<Long, DevVec> bounds(3 * nb);
-  detail::hostToDevice(h.begin(), 3 * nb, bounds.begin());
-  const Long* const so_p = thrust::raw_pointer_cast(bounds.data());
-  const Long* const doff_p = so_p + nb;
-  const Long* const l_p = so_p + 2 * nb;
 #if defined(__CUDACC__) && !defined(__HIPCC__)
   const thrust::counting_iterator<Long> blocks(0);
-  const auto from = thrust::make_transform_iterator(blocks, BlockPtr<const T>{src, so_p, w});
-  const auto to = thrust::make_transform_iterator(blocks, BlockPtr<T>{dst, doff_p, w});
-  const auto bytes = thrust::make_transform_iterator(blocks, BlockBytes{l_p, w * (Long)sizeof(T)});
+  const auto from = thrust::make_transform_iterator(blocks, BlockPtr<const T>{src, srcoff, w});
+  const auto to = thrust::make_transform_iterator(blocks, BlockPtr<T>{dst, dstoff, w});
+  const auto bytes = thrust::make_transform_iterator(blocks, BlockBytes{len, w * (Long)sizeof(T)});
   std::size_t tmp_bytes = 0;
   SCTL_ASSERT(cub::DeviceMemcpy::Batched(nullptr, tmp_bytes, from, to, bytes, nb) == cudaSuccess);
   DeviceScratch<char, DevVec> tmp(std::max<std::size_t>(tmp_bytes, 1));  // a null buffer would mean a size query
@@ -2373,67 +2460,106 @@ void blockCopy(const Policy& pol, T* dst, const T* src,
     const bool aligned = !(w % (Long)sizeof(Word)) && !((std::uintptr_t)dst % sizeof(Word)) && !((std::uintptr_t)src % sizeof(Word));
     if (aligned) {
       thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nb, BlockCopyFunctor<Word>{
-          (const Word*)src, (Word*)dst, so_p, doff_p, l_p, w / (Long)sizeof(Word)});
+          (const Word*)src, (Word*)dst, srcoff, dstoff, len, w / (Long)sizeof(Word)});
       return;
     }
   }
-  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nb, BlockCopyFunctor<T>{src, dst, so_p, doff_p, l_p, w});
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nb, BlockCopyFunctor<T>{src, dst, srcoff, dstoff, len, w});
 #endif
 }
 
 /**
- * One destination block per call, summing every contribution addressed to it:
- * `dst[dstoff[g]*w + j] += src[srcoff[k]*w + j]` over the contributions `k` in `[gdsp[g], gdsp[g+1])`.
- *
- * A thread per destination, not per contribution: in the reduce direction several ranks hold a
- * partial value for the same shared ancestor, so the contributions are not independent writes.
+ * The received blocks, sorted by the node they belong to (`key`, with `perm` each one's place among the
+ * received blocks): the first of each run adds the whole run into its node's block, so a node several
+ * ranks sent is written by one thread. `dst[dsp[key]*w + j] += src[rddsp[perm]*w + j]` for `j < cnt[key]*w`.
+ * A block sent empty adds nothing, and neither does a node this rank does not hold.
  */
-template <class T> struct BlockAddFunctor {
+template <class T> struct RunAddFunctor {
+  const Long* key;
+  const Long* perm;
+  const Long* rdcnt;  // items per received block
+  const Long* rddsp;  // offset of each received block, in items
+  const Long* cnt;    // items per node
+  const Long* dsp;    // offset of each node's block, in items
   const T* src;
   T* dst;
-  const Long* srcoff;  // per contribution, grouped by destination
-  const Long* dstoff;  // per destination
-  const Long* len;     // per destination
-  const Long* gdsp;    // per destination, with a trailing total
+  Long n;
   Long w;
-  SCTL_GPU_HD void operator()(Long g) const {
-    T* const d = dst + dstoff[g] * w;
-    const Long n = len[g] * w;
-    for (Long k = gdsp[g]; k < gdsp[g + 1]; k++) {
-      const T* const s = src + srcoff[k] * w;
-      for (Long j = 0; j < n; j++) d[j] += s[j];
+  SCTL_GPU_HD void operator()(Long k) const {
+    const Long node = key[k];
+    if ((k && key[k - 1] == node) || node < 0) return;
+    T* const d = dst + dsp[node] * w;
+    const Long len = cnt[node] * w;
+    for (Long q = k; q < n && key[q] == node; q++) {
+      if (!rdcnt[perm[q]]) continue;
+      const T* const s = src + rddsp[perm[q]] * w;
+      for (Long j = 0; j < len; j++) d[j] += s[j];
     }
   }
 };
 
-/** `blockCopy` with `+=`, over values rather than bytes: the reduce half of ReduceBroadcast, in one
- *  pass over the destinations rather than one per contribution. See `BlockAddFunctor`. */
-template <template <class...> class DevVec, class Policy, class T>
-void blockAdd(const Policy& pol, T* dst, const T* src, sctl::ConstIterator<Long> srcoff, sctl::ConstIterator<Long> dstoff,
-              sctl::ConstIterator<Long> len, sctl::ConstIterator<Long> gdsp, Long ng, Long w) {
-  if (ng <= 0) return;
-  if constexpr (!detail::is_device_vector_v<DevVec<char>>) {
-    sctl::omp_par::parallel_for(ng, [&](const Long g) {
-      T* const d = dst + dstoff[g] * w;
-      const Long n = len[g] * w;
-      for (Long k = gdsp[g]; k < gdsp[g + 1]; k++) {
-        const T* const s = src + srcoff[k] * w;
-        for (Long j = 0; j < n; j++) d[j] += s[j];
-      }
-    }, false, ng > 256);
-    return;
+/** Each node sent: its items and where they lie in the data, or none for a node not held. */
+struct SendBlockFunctor {
+  const Long* sidx;
+  const Long* cnt;
+  const Long* dsp;
+  Long* sdcnt;
+  Long* soff;
+  SCTL_GPU_HD void operator()(Long i) const {
+    const Long k = sidx[i];
+    sdcnt[i] = (k >= 0 ? cnt[k] : 0);
+    soff[i] = (k >= 0 ? dsp[k] : 0);
   }
-  const Long nc = gdsp[ng], nh = nc + 3 * ng + 1;
-  sctl::ScratchBuf<Long> h(nh);  // one upload, as in blockCopy
-  std::copy(srcoff, srcoff + nc, h.begin());
-  std::copy(dstoff, dstoff + ng, h.begin() + nc);
-  std::copy(len, len + ng, h.begin() + nc + ng);
-  std::copy(gdsp, gdsp + ng + 1, h.begin() + nc + 2 * ng);
-  DeviceScratch<Long, DevVec> bounds(nh);
-  detail::hostToDevice(h.begin(), nh, bounds.begin());
-  const Long* const b = thrust::raw_pointer_cast(bounds.data());
-  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), ng, BlockAddFunctor<T>{src, dst, b, b + nc, b + nc + ng, b + nc + 2 * ng, w});
-}
+};
+
+/** A scan over a node list, at the list's rank boundaries: `out[p] = off[bnd[p]]`. */
+struct AtBoundaries {
+  const Long* off;
+  const Long* bnd;
+  Long* out;
+  SCTL_GPU_HD void operator()(Long p) const { out[p] = off[bnd[p]]; }
+};
+
+/** `dst[i] = dsp[ridx[i]]`: where each received block goes, in items. */
+struct GatherOffsets {
+  const Long* ridx;
+  const Long* dsp;
+  Long* dst;
+  SCTL_GPU_HD void operator()(Long i) const { dst[i] = dsp[ridx[i]]; }
+};
+
+/** `*differs = 1` if a received block's count is not the count its node holds. */
+struct CountDiffers {
+  const Long* rdcnt;
+  const Long* ridx;
+  const Long* cnt;
+  Long* differs;
+  SCTL_GPU_HD void operator()(Long i) const { if (rdcnt[i] != cnt[ridx[i]]) *differs = 1; }
+};
+
+/** `*bad = 1` if a non-empty received block is for a node this rank does not hold, or of another count. */
+struct ReduceMismatch {
+  const Long* rdcnt;
+  const Long* ridx;
+  const Long* cnt;
+  Long* bad;
+  SCTL_GPU_HD void operator()(Long i) const { if (rdcnt[i] && (ridx[i] < 0 || cnt[ridx[i]] != rdcnt[i])) *bad = 1; }
+};
+
+/** Counts of the nodes outside this rank's own `[ob, oe)` set to zero. */
+struct KeepOwned {
+  Long* cnt;
+  Long ob, oe;
+  SCTL_GPU_HD void operator()(Long i) const { if (i < ob || oe <= i) cnt[i] = 0; }
+};
+
+/** `cnt[ridx[i]] = rdcnt[i]`. A ghost has one owner, so no two blocks write one node. */
+struct ScatterCounts {
+  const Long* rdcnt;
+  const Long* ridx;
+  Long* cnt;
+  SCTL_GPU_HD void operator()(Long i) const { cnt[ridx[i]] = rdcnt[i]; }
+};
 
 /**
  * The plan for sending rank p the nodes `smid[sndsp[p], sndsp[p+1])`, with each node found in `nodes` on
@@ -2443,147 +2569,132 @@ template <Integer DIM, template <class...> class DevVec, class Plan>
 void planBlocks(const Comm& comm, sctl::ConstIterator<Morton<DIM>> smid, Long Ns, sctl::ConstIterator<Long> sncnt,
                 const DevVec<Morton<DIM>>& nodes, Plan& plan) {
   const Long np = comm.Size();
-  plan.sncnt.ReInit(np);
-  plan.rncnt.ReInit(np);
-  for (Long p = 0; p < np; p++) plan.sncnt[p] = sncnt[p];
-  detail::transposeCountsSparse(plan.sncnt, plan.rncnt, detail::TAG_PLAN_COUNTS, comm);
+  plan.scnt.ReInit(np);
+  plan.rcnt.ReInit(np);
+  for (Long p = 0; p < np; p++) plan.scnt[p] = sncnt[p];
+  detail::transposeCountsSparse(plan.scnt, plan.rcnt, detail::TAG_PLAN_COUNTS, comm);
   sctl::ScratchBuf<Long> sndsp(np + 1), rndsp(np + 1);
-  detail::scanv(sndsp.begin(), plan.sncnt.begin(), np);
-  const Long Nr = detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
+  detail::scanv(sndsp.begin(), plan.scnt.begin(), np);
+  const Long Nr = detail::scanv(rndsp.begin(), plan.rcnt.begin(), np);
   sctl::ScratchBuf<Morton<DIM>> rmid(Nr);
-  comm.Alltoallv(smid, plan.sncnt.begin(), sndsp.begin(), rmid.begin(), plan.rncnt.begin(), rndsp.begin());
-  { // searched where the node list lives, so only the keys and their indices cross the bus
+  comm.Alltoallv(smid, plan.scnt.begin(), sndsp.begin(), rmid.begin(), plan.rcnt.begin(), rndsp.begin());
+  { // searched where the node list lives, where the indices stay
     sctl::ScratchBuf<Morton<DIM>> key(Ns + Nr);
     std::copy(smid, smid + Ns, key.begin());
     std::copy(rmid.begin(), rmid.begin() + Nr, key.begin() + Ns);
     DeviceScratch<Morton<DIM>, DevVec> key_d(Ns + Nr);
-    DeviceScratch<Long, DevVec> idx_d(Ns + Nr);
     detail::hostToDevice(key.begin(), Ns + Nr, key_d.begin());
-    thrust::transform(detail::scratch_policy<DevVec, Morton<DIM>>(), key_d.begin(), key_d.end(), idx_d.begin(),
-                      detail::FindFunctor<Morton<DIM>>{thrust::raw_pointer_cast(nodes.data()), (Long)nodes.size()});
-    plan.sidx.ReInit(Ns);
-    plan.ridx.ReInit(Nr);
-    detail::deviceToHost(idx_d.data(), Ns, plan.sidx.begin());
-    detail::deviceToHost(idx_d.data() + Ns, Nr, plan.ridx.begin());
+    const auto pol = detail::scratch_policy<DevVec, Morton<DIM>>();
+    const detail::FindFunctor<Morton<DIM>> find{thrust::raw_pointer_cast(nodes.data()), (Long)nodes.size()};
+    detail::resizeDiscard(plan.sidx, Ns);
+    detail::resizeDiscard(plan.ridx, Nr);
+    thrust::transform(pol, key_d.begin(), key_d.begin() + Ns, plan.sidx.begin(), find);
+    thrust::transform(pol, key_d.begin() + Ns, key_d.end(), plan.ridx.begin(), find);
   }
   plan.stale = false;
 }
 
 /**
- * Send each rank its nodes of `plan` with their `cnt` items of `w` bytes out of `data`, and receive the
- * same. `consume` then sees the received nodes as my indices with their item counts, item offsets and
- * packed bytes.
+ * Send each rank its nodes of `plan` with their `cnt` items of `w` bytes out of `data` (`dsp` the scan of
+ * `cnt`, all in backend memory), and receive the same. Everything per node stays in backend memory; the
+ * host reads back the items each rank sends and receives, which MPI needs, in two transfers, the first
+ * after the sends are counted and the second after the receives are. `check(Nr, rdcnt, out)` may queue work
+ * writing one value to the zeroed word `out`, which comes back with the second transfer. `consume` then
+ * gets the received blocks: their item counts and offsets in the packed bytes, the bytes, the items
+ * received from each rank, scanned (np+1), and the checked value.
  */
-template <template <class...> class DevVec, class Policy, class Plan, class Consume>
-void exchangeBlocks(const Policy& pol, const Comm& comm, const Plan& plan, const sctl::Vector<Long>& cnt, sctl::ConstIterator<Long> dsp,
-                    const DevVec<char>& data, Long w, Consume&& consume) {
-  const Long np = comm.Size(), Ns = plan.sidx.Dim(), Nr = plan.ridx.Dim();
-  sctl::ScratchBuf<Long> sndsp(np + 1), rndsp(np + 1);
-  detail::scanv(sndsp.begin(), plan.sncnt.begin(), np);
-  detail::scanv(rndsp.begin(), plan.rncnt.begin(), np);
+template <template <class...> class DevVec, class Policy, class Plan, class Check, class Consume>
+void exchangeBlocks(const Policy& pol, const Comm& comm, const Plan& plan, const Long* cnt, const Long* dsp,
+                    const DevVec<char>& data, Long w, Check&& check, Consume&& consume) {
+  const Long np = comm.Size(), Ns = (Long)plan.sidx.size(), Nr = (Long)plan.ridx.size();
+  sctl::ScratchBuf<Long> bnd(2 * (np + 1));  // the rank boundaries in the send list, then the receive list
+  detail::scanv(bnd.begin(), plan.scnt.begin(), np);
+  detail::scanv(bnd.begin() + np + 1, plan.rcnt.begin(), np);
+  DeviceScratch<Long, DevVec> bnd_d(2 * (np + 1)), sdcnt(Ns), soff(Ns), sddsp(Ns + 1), rdcnt(Nr), rddsp(Nr + 1);
+  DeviceScratch<Long, DevVec> back_d(2 * (np + 1) + 1);  // items sent per rank, scanned; the same received; the check
+  detail::hostToDevice(bnd.begin(), 2 * (np + 1), bnd_d.begin());
+  const Long* const sb = thrust::raw_pointer_cast(bnd_d.data());
+  Long* const back = thrust::raw_pointer_cast(back_d.data());
+  sctl::ScratchBuf<Long> tot(2 * (np + 1) + 1);  // `back` on the host
 
-  sctl::ScratchBuf<Long> sdcnt(Ns), rdcnt(Nr), soff(Ns);
-  sctl::omp_par::parallel_for(Ns, [&](const Long i) {  // how many items each requested node carries here
-    const Long k = plan.sidx[i];
-    sdcnt[i] = (k >= 0 ? cnt[k] : 0);
-    soff[i] = (k >= 0 ? dsp[k] : 0);
-  }, false, Ns > 256);
-  comm.Alltoallv(sdcnt.begin(), plan.sncnt.begin(), sndsp.begin(), rdcnt.begin(), plan.rncnt.begin(), rndsp.begin());
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Ns, SendBlockFunctor{thrust::raw_pointer_cast(plan.sidx.data()), cnt, dsp,
+                                                                                    thrust::raw_pointer_cast(sdcnt.data()), thrust::raw_pointer_cast(soff.data())});
+  detail::scanOffsets<DevVec>(pol, thrust::raw_pointer_cast(sdcnt.data()), thrust::raw_pointer_cast(sddsp.data()), Ns);
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), np + 1, AtBoundaries{thrust::raw_pointer_cast(sddsp.data()), sb, back});
+  detail::deviceToHost(back_d.data(), np + 1, tot.begin());
+  DeviceScratch<char, DevVec> sbuf(tot[np] * w);
+  blockCopy<DevVec>(pol, thrust::raw_pointer_cast(sbuf.data()), thrust::raw_pointer_cast(data.data()), thrust::raw_pointer_cast(soff.data()),
+                    thrust::raw_pointer_cast(sddsp.data()), thrust::raw_pointer_cast(sdcnt.data()), Ns, w);
+  detail::exchange<DevVec>(pol, (const Long*)thrust::raw_pointer_cast(sdcnt.data()), thrust::raw_pointer_cast(rdcnt.data()), plan.scnt, plan.rcnt, Long(1), comm);
 
-  sctl::ScratchBuf<Long> sddsp(Ns + 1), rddsp(Nr + 1);
-  const Long Nsend = detail::scanv(sddsp.begin(), sdcnt.begin(), Ns);
-  const Long Nrecv = detail::scanv(rddsp.begin(), rdcnt.begin(), Nr);
-  DeviceScratch<char, DevVec> sbuf(Nsend * w), rbuf(Nrecv * w);
-  blockCopy<DevVec>(pol, thrust::raw_pointer_cast(sbuf.data()), thrust::raw_pointer_cast(data.data()), soff.begin(), sddsp.begin(), sdcnt.begin(), Ns, w);
-  sctl::ScratchBuf<Long> sbc(np), rbc(np);  // bytes per rank: the item offsets differenced at the rank boundaries
+  detail::scanOffsets<DevVec>(pol, thrust::raw_pointer_cast(rdcnt.data()), thrust::raw_pointer_cast(rddsp.data()), Nr);
+  thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), np + 1, AtBoundaries{thrust::raw_pointer_cast(rddsp.data()), sb + np + 1, back + np + 1});
+  thrust::fill_n(pol, back_d.begin() + 2 * (np + 1), 1, Long(0));
+  check(Nr, (const Long*)thrust::raw_pointer_cast(rdcnt.data()), back + 2 * (np + 1));
+  detail::deviceToHost(back_d.data() + np + 1, np + 2, tot.begin() + np + 1);
+  DeviceScratch<char, DevVec> rbuf(tot[2 * np + 1] * w);
+  sctl::ScratchBuf<Long> sbc(np), rbc(np);  // bytes per rank
   for (Long p = 0; p < np; p++) {
-    sbc[p] = (sddsp[sndsp[p + 1]] - sddsp[sndsp[p]]) * w;
-    rbc[p] = (rddsp[rndsp[p + 1]] - rddsp[rndsp[p]]) * w;
+    sbc[p] = (tot[p + 1] - tot[p]) * w;
+    rbc[p] = (tot[np + 2 + p] - tot[np + 1 + p]) * w;
   }
   detail::alltoallv<DevVec>(pol, thrust::raw_pointer_cast(sbuf.data()), thrust::raw_pointer_cast(rbuf.data()), sbc, rbc, Long(1), comm);
-  consume(Nr, (sctl::ConstIterator<Long>)plan.ridx.begin(), (sctl::ConstIterator<Long>)rdcnt.begin(), (sctl::ConstIterator<Long>)rddsp.begin(), (const char*)thrust::raw_pointer_cast(rbuf.data()));
+  consume(Nr, (const Long*)thrust::raw_pointer_cast(rdcnt.data()), (const Long*)thrust::raw_pointer_cast(rddsp.data()),
+          (const char*)thrust::raw_pointer_cast(rbuf.data()), (sctl::ConstIterator<Long>)tot.begin() + np + 1, tot[2 * (np + 1)]);
 }
 
 }  // namespace detail_bcast
 
 template <class Real, Integer DIM, template <class...> class DevVec>
 void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
-  const Long np = comm_.Size();
+  const Long np = comm_.Size(), rank = comm_.Rank();
   if (np == 1) return;
 #ifdef SCTL_HAVE_MPI
   const detail::StageTimer<DevVec> prof{comm_};
   prof.tic("GPUTree::Broadcast", 6);
   const auto pol = detail::scratch_policy<DevVec, char>();
   DevVec<char>& data = NodeData_(name);
-  sctl::Vector<Long>& cnt = NodeCnt_(name);
+  NodeCounts& c = NodeCnt_(name);
   const Long Nn = (Long)node_mid_.size();
-  SCTL_ASSERT(cnt.Dim() == Nn);
-
-  if (halo_plan_.stale) {  // the halo the build exchanged, with its indices brought to the host
-    halo_plan_.sncnt = halo_.scnt;
-    halo_plan_.rncnt = halo_.rcnt;
-    halo_plan_.sidx.ReInit((Long)halo_.sidx.size());
-    halo_plan_.ridx.ReInit((Long)halo_.ridx.size());
-    detail::deviceToHost(halo_.sidx.data(), halo_plan_.sidx.Dim(), halo_plan_.sidx.begin());
-    detail::deviceToHost(halo_.ridx.data(), halo_plan_.ridx.Dim(), halo_plan_.ridx.begin());
-    halo_plan_.stale = false;
-  }
-  sctl::ScratchBuf<Long> dsp(Nn + 1);
-  detail::scanv(dsp.begin(), cnt.begin(), Nn);
+  SCTL_ASSERT((Long)c.dev.size() == Nn);
+  Long* const cp = thrust::raw_pointer_cast(c.dev.data());
+  const Long* const rp = thrust::raw_pointer_cast(halo_.ridx.data());
+  DeviceScratch<Long, DevVec> dsp(Nn + 1);
+  detail::scanOffsets<DevVec>(pol, cp, thrust::raw_pointer_cast(dsp.data()), Nn);
   const Long w = node_width_.at(name);  // bytes per item; Broadcast only copies
 
   const Long ob = owned_begin_, oe = owned_end_;
-  detail_bcast::exchangeBlocks<DevVec>(pol, comm_, halo_plan_, cnt, dsp.begin(), data, w,
-      [&pol, &data, &cnt, &dsp, Nn, w, ob, oe](Long Nr, sctl::ConstIterator<Long> ridx, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
-        for (Long i = 0; i < Nr; i++) SCTL_ASSERT(ridx[i] >= 0);
-        // where each arriving block is written, given the offsets the nodes will have
-        const auto packRecv = [Nr, rdcnt, rddsp, ridx](sctl::ConstIterator<Long> off, sctl::Iterator<Long> a, sctl::Iterator<Long> b, sctl::Iterator<Long> l) {
-          Long m = 0;
-          for (Long i = 0; i < Nr; i++) {
-            if (!rdcnt[i]) continue;
-            a[m] = rddsp[i];
-            b[m] = off[ridx[i]];
-            l[m] = rdcnt[i];
-            m++;
-          }
-          return m;
-        };
-        { // Nothing moves when every ghost slot gets back the count it already had. Deciding that
-          // costs a pass over what arrived and over the ghosts, never over the whole node list.
-          using Pair = std::pair<Long,Long>;
-          const Pair changed_arriving = sctl::omp_par::parallel_reduce(Nr, Pair(0, 0), [&](const Long i) {
-            return Pair(rdcnt[i] != cnt[ridx[i]], rdcnt[i] != 0);
-          }, [](const Pair& a, const Pair& b) { return Pair(a.first + b.first, a.second + b.second); }, Nr > 256);
-          const Long changed = changed_arriving.first;
-          const Long arriving = changed_arriving.second;
-          const auto sum = [](const Long a, const Long b) { return a + b; };
-          Long occupied = sctl::omp_par::parallel_reduce(ob, (Long)0, [&](const Long i) { return (Long)(cnt[i] != 0); }, sum, ob > 256);  // the ghosts below my range
-          occupied += sctl::omp_par::parallel_reduce(Nn - oe, (Long)0, [&](const Long i) { return (Long)(cnt[oe + i] != 0); }, sum, Nn - oe > 256);  // and above it
-          if (!changed && arriving == occupied) {
-            sctl::ScratchBuf<Long> a(Nr), b(Nr), l(Nr);
-            const Long m = packRecv(dsp.begin(), a.begin(), b.begin(), l.begin());
-            detail_bcast::blockCopy<DevVec>(pol, (char*)thrust::raw_pointer_cast(data.data()), rbuf, a.begin(), b.begin(), l.begin(), m, w);
-            return;
-          }
+  detail_bcast::exchangeBlocks<DevVec>(pol, comm_, halo_, cp, thrust::raw_pointer_cast(dsp.data()), data, w,
+      [&pol, cp, rp](Long Nr, const Long* rdcnt, Long* differs) {
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::CountDiffers{rdcnt, rp, cp, differs});
+      },
+      [&pol, &data, &c, &dsp, cp, rp, Nn, w, ob, oe, np, rank](Long Nr, const Long* rdcnt, const Long* rddsp, const char* rbuf, sctl::ConstIterator<Long> ritems, Long differs) {
+        Long* const dp = thrust::raw_pointer_cast(dsp.data());
+        DeviceScratch<Long, DevVec> dst(Nr);  // where each received block goes, in items
+        Long* const tp = thrust::raw_pointer_cast(dst.data());
+        const Long nrecv = ritems[np];
+        // Nothing moves when every ghost slot gets back the count it already had: no received count
+        // differs, and the ghosts hold no items besides the ones arriving.
+        if (!differs && nrecv == c.total - c.owned) {
+          thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::GatherOffsets{rp, dp, tp});
+          detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(data.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w);
+          return;
         }
-        // rebuild the array: only my own nodes keep what they held, every ghost comes from its owner
-        sctl::Vector<Long> cnt_new(Nn);
-        #pragma omp parallel for schedule(static)
-        for (Long i = 0; i < Nn; i++) cnt_new[i] = (ob <= i && i < oe ? cnt[i] : 0);
-        for (Long i = 0; i < Nr; i++) cnt_new[ridx[i]] = rdcnt[i];  // a ghost has one owner, so no two agree
-        sctl::ScratchBuf<Long> dsp_new(Nn + 1);
-        const Long nnew = detail::scanv(dsp_new.begin(), cnt_new.begin(), Nn);
+        // Rebuild the array: only my own nodes keep what they held, every ghost comes from its owner. A
+        // rank sends only its own nodes, so what comes from lower ranks lies below mine, and the rest above.
+        const Long before = ritems[rank];
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nn, detail_bcast::KeepOwned{cp, ob, oe});
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::ScatterCounts{rdcnt, rp, cp});
+        detail::scanOffsets<DevVec>(pol, cp, dp, Nn);
         DevVec<char>& out = detail::PersistentBuffer<char, DevVec, detail::Buf::BcastOut>();
-        detail::resizeDiscard(out, nnew * w);
-        // my own blocks keep their contents, at their new offsets
-        detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(out.data()), thrust::raw_pointer_cast(data.data()), dsp.begin() + ob, dsp_new.begin() + ob, cnt.begin() + ob, oe - ob, w);
-        { // every received block refills its node's slot, whatever that slot held before
-          sctl::ScratchBuf<Long> a(Nr), b(Nr), l(Nr);
-          const Long m = packRecv(dsp_new.begin(), a.begin(), b.begin(), l.begin());
-          detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(out.data()), rbuf, a.begin(), b.begin(), l.begin(), m, w);
-        }
+        detail::resizeDiscard(out, (c.owned + nrecv) * w);
+        thrust::copy(pol, data.begin() + c.before * w, data.begin() + (c.before + c.owned) * w, out.begin() + before * w);
+        thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::GatherOffsets{rp, dp, tp});
+        detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(out.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w);
         data.swap(out);
-        cnt.Swap(cnt_new);
+        c.before = before;
+        c.total = c.owned + nrecv;
+        c.host_stale = true;
       });
   prof.toc();
 #endif
@@ -2599,9 +2710,9 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
   prof.tic("GPUTree::ReduceBroadcast", 6);
   const auto pol = detail::scratch_policy<DevVec, ValueType>();
   DevVec<char>& data = NodeData_(name);
-  sctl::Vector<Long>& cnt = NodeCnt_(name);
+  const NodeCounts& c = NodeCnt_(name);
   const Long Nn = (Long)node_mid_.size();
-  SCTL_ASSERT(cnt.Dim() == Nn);
+  SCTL_ASSERT((Long)c.dev.size() == Nn);
   if (ancestor_plan_.stale) { // the ancestors of my first node are shared with earlier ranks
     const Long Ns = mins_[rank].Depth();
     sctl::ScratchBuf<Morton<DIM>> smid(Ns);
@@ -2614,41 +2725,28 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
     }
     detail_bcast::planBlocks<DIM, DevVec>(comm_, smid.begin(), Ns, sncnt.begin(), node_mid_, ancestor_plan_);
   }
-  sctl::ScratchBuf<Long> dsp(Nn + 1);
-  detail::scanv(dsp.begin(), cnt.begin(), Nn);
+  const Long* const cp = thrust::raw_pointer_cast(c.dev.data());
+  const Long* const rp = thrust::raw_pointer_cast(ancestor_plan_.ridx.data());
+  DeviceScratch<Long, DevVec> dsp(Nn + 1);
+  detail::scanOffsets<DevVec>(pol, cp, thrust::raw_pointer_cast(dsp.data()), Nn);
   const Long dof = node_width_.at(name) / (Long)sizeof(ValueType);
 
   { // send them my partial values
-    detail_bcast::exchangeBlocks<DevVec>(pol, comm_, ancestor_plan_, cnt, dsp.begin(), data, dof * (Long)sizeof(ValueType),
-        [&pol, &data, &cnt, &dsp, dof](Long Nr, sctl::ConstIterator<Long> ridx, sctl::ConstIterator<Long> rdcnt, sctl::ConstIterator<Long> rddsp, const char* rbuf) {
-          // Add the received blocks into the nodes they belong to, in one pass. Several ranks can
-          // send the same shared ancestor, so group the contributions by node first.
-          ValueType* const d = (ValueType*)thrust::raw_pointer_cast(data.data());
-          const ValueType* const r = (const ValueType*)rbuf;
-          sctl::ScratchBuf<std::pair<Long,Long>> hit(Nr);  // (node index, offset of the block sent for it)
-          Long m = 0;
-          for (Long i = 0; i < Nr; i++) {
-            if (!rdcnt[i]) continue;
-            const Long idx = ridx[i];
-            SCTL_ASSERT_MSG(idx >= 0, "GPUTree::ReduceBroadcast: received a node this rank does not hold");
-            SCTL_ASSERT_MSG(cnt[idx] == rdcnt[i], "GPUTree::ReduceBroadcast: item count differs from the sender's");
-            hit[m++] = std::make_pair(idx, rddsp[i]);
-          }
-          std::sort(hit.begin(), hit.begin() + m);
-          sctl::ScratchBuf<Long> soff(m), doff(m), len(m), gdsp(m + 1);
-          Long ng = 0;
-          gdsp[0] = 0;
-          for (Long k = 0; k < m; k++) {
-            soff[k] = hit[k].second;
-            if (!k || hit[k].first != hit[k-1].first) {  // a new destination node
-              doff[ng] = dsp[hit[k].first];
-              len[ng] = cnt[hit[k].first];
-              gdsp[ng] = k;
-              ng++;
-            }
-          }
-          gdsp[ng] = m;
-          detail_bcast::blockAdd<DevVec>(pol, d, r, soff.begin(), doff.begin(), len.begin(), gdsp.begin(), ng, dof);
+    detail_bcast::exchangeBlocks<DevVec>(pol, comm_, ancestor_plan_, cp, thrust::raw_pointer_cast(dsp.data()), data, dof * (Long)sizeof(ValueType),
+        [&pol, cp, rp](Long Nr, const Long* rdcnt, Long* bad) {
+          thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::ReduceMismatch{rdcnt, rp, cp, bad});
+        },
+        [&pol, &data, &dsp, cp, rp, dof](Long Nr, const Long* rdcnt, const Long* rddsp, const char* rbuf, sctl::ConstIterator<Long>, Long bad) {
+          SCTL_ASSERT_MSG(!bad, "GPUTree::ReduceBroadcast: a received node is not held here, or its item count differs from the sender's");
+          // Several ranks can send the same shared ancestor, so the blocks are grouped by node first.
+          DeviceScratch<Long, DevVec> key(Nr), perm(Nr);
+          using It = detail::ScratchIterator<Long, DevVec>;
+          thrust::copy(pol, It(const_cast<Long*>(rp)), It(const_cast<Long*>(rp)) + Nr, key.begin());
+          thrust::sequence(pol, perm.begin(), perm.end(), Long(0));
+          detail::local_sort_by_key(pol, key, perm, Nr);
+          thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::RunAddFunctor<ValueType>{
+              thrust::raw_pointer_cast(key.data()), thrust::raw_pointer_cast(perm.data()), rdcnt, rddsp, cp, thrust::raw_pointer_cast(dsp.data()),
+              (const ValueType*)rbuf, (ValueType*)thrust::raw_pointer_cast(data.data()), Nr, dof});
         });
   }
   Broadcast(name);
@@ -2734,20 +2832,20 @@ PtTree<Real, DIM, DevVec, BaseTree>::PtTree(const Comm& comm, bool seed) : BaseT
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
-void PtTree<Real, DIM, DevVec, BaseTree>::nodeCounts(const std::string& name, sctl::Vector<Long>& cnt) const {
+typename BaseTree::NodeCounts PtTree<Real, DIM, DevVec, BaseTree>::nodeCounts(const std::string& name) const {
   const auto pol = detail::scratch_policy<DevVec, MortonCode<DIM>>();
   const auto& node_mid = this->GetNodeMID();
   const auto& pm = groups_.find(name)->second.SortedKeys();
   const Long Nn = (Long)node_mid.size(), Npt = (Long)pm.size();
-  // Difference on the device, so only the finished counts cross the bus.
   DeviceScratch<Long, DevVec> pos(Nn + 1);
   const auto nc0 = thrust::make_transform_iterator(node_mid.begin(), detail_ptTree::NodeToCodeFunctor<DIM>{});
   thrust::lower_bound(pol, pm.begin(), pm.begin() + Npt, nc0, nc0 + Nn, pos.begin());
   thrust::fill(pol, pos.begin() + Nn, pos.begin() + Nn + 1, Npt);
-  DeviceScratch<Long, DevVec> d(Nn);
-  thrust::transform(pol, pos.begin() + 1, pos.begin() + Nn + 1, pos.begin(), d.begin(), thrust::minus<Long>());
-  if (cnt.Dim() != Nn) cnt.ReInit(Nn);
-  detail::deviceToHost(d.data(), Nn, cnt.begin());
+  typename BaseTree::NodeCounts c;
+  c.dev.resize(Nn);
+  thrust::transform(pol, pos.begin() + 1, pos.begin() + Nn + 1, pos.begin(), c.dev.begin(), thrust::minus<Long>());
+  c.owned = c.total = Npt;
+  return c;
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
@@ -2774,7 +2872,10 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticles(const std::string& name, 
   for (auto& kv : pt_data_) {  // an existing group's data sets no longer match its particles: emptied, storage kept
     if (kv.second.particle_name == name && kv.first != name) {
       this->NodeData_(kv.first).resize(0);
-      this->NodeCnt_(kv.first).SetZero();
+      auto& c = this->NodeCnt_(kv.first);
+      thrust::fill(pol, c.dev.begin(), c.dev.end(), Long(0));
+      c.before = c.owned = c.total = 0;
+      c.host_stale = true;
       kv.second.dof = 0;
     }
   }
@@ -2804,9 +2905,7 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticleData(const std::string& dat
   // The items are this rank's own, so they go in the owned window. The counts come from the particle
   // group, whose ghost slots a Broadcast may have filled; those slots stay unwritten here, as they
   // hold their owner's values and only a Broadcast of this data set brings them.
-  Long owned0 = 0, owned1 = 0;
-  this->GetOwnedRange(owned0, owned1);
-  const Long begin = sctl::omp_par::reduce(this->NodeCnt_(data_name).begin(), owned0) * dof;
+  const Long begin = this->NodeCnt_(data_name).before * dof;
   // the forward scatter reads the caller's array and writes the stored buffer, so neither end is copied
   it->second.ScatterForward((Real*)thrust::raw_pointer_cast(this->NodeData_(data_name).data()) + begin, (const Real*)thrust::raw_pointer_cast(data.data()), dof);
 }
@@ -2814,63 +2913,54 @@ void PtTree<Real, DIM, DevVec, BaseTree>::AddParticleData(const std::string& dat
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
 void PtTree<Real, DIM, DevVec, BaseTree>::AddParticleData(const std::string& data_name, const std::string& particle_name, Long dof) {
   SCTL_ASSERT_MSG(groups_.find(particle_name) != groups_.end(), "PtTree::AddParticleData: unknown particle group.");
-  if (data_name == particle_name) {  // the group's own coordinates: count its particles per node
-    sctl::ScratchBuf<Long> cnt_buf((Long)this->GetNodeMID().size());  // AddData copies the counts out
-    sctl::Vector<Long> cnt(cnt_buf.size(), cnt_buf.begin(), false);
-    nodeCounts(particle_name, cnt);
-    this->template AddData<Real>(data_name, dof, cnt);
-  } else {  // the group's counts already exist, ghost slots and all, so the layouts stay in step
-    this->template AddData<Real>(data_name, dof, this->NodeCnt_(particle_name));
-  }
+  sctl::tree_detail::assert_same_dof(this->GetComm(), dof, "PtTree::AddParticleData");
+  // the group's own coordinates are counted from its particles; any other set takes the group's
+  // counts, ghost slots and all, so the layouts stay in step
+  this->addData_(data_name, dof * (Long)sizeof(Real), data_name == particle_name ? nodeCounts(particle_name) : typename BaseTree::NodeCounts(this->NodeCnt_(particle_name)));
   this->data_moved_by_derived_.insert(data_name);
   pt_data_[data_name] = PtData{particle_name, dof};
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
-Long PtTree<Real, DIM, DevVec, BaseTree>::particleDataDof(const std::string& data_name, DataView<const Real, DevVec>& raw, sctl::Vector<Long>& cnt) const {
+Long PtTree<Real, DIM, DevVec, BaseTree>::particleDataDof(const std::string& data_name, DataView<const Real, DevVec>& raw) const {
   const auto it = pt_data_.find(data_name);
   SCTL_ASSERT_MSG(it != pt_data_.end(), "PtTree::GetParticleData: unknown data name.");
+  DataView<const Long, DevVec> cnt;
   this->GetData(raw, cnt, data_name);
-  SCTL_ASSERT(raw.size() == sctl::omp_par::reduce(cnt.begin(), cnt.Dim()) * it->second.dof);
+  SCTL_ASSERT(raw.size() == this->NodeCnt_(data_name).total * it->second.dof);
   return it->second.dof;
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
-void PtTree<Real, DIM, DevVec, BaseTree>::scatterParticleData(const std::string& data_name, DataView<const Real, DevVec> raw, const sctl::Vector<Long>& cnt, Long dof, Real* out) const {
+void PtTree<Real, DIM, DevVec, BaseTree>::scatterParticleData(const std::string& data_name, DataView<const Real, DevVec> raw, Long dof, Real* out) const {
   if (dof == 0) return;  // an emptied set: nothing to scatter
   // the reverse scatter reads the stored buffer and writes the output, so the payload is touched once
   const auto& g = groups_.find(pt_data_.find(data_name)->second.particle_name)->second;
-  Long owned0 = 0, owned1 = 0;  // a Broadcast may have filled the ghost slots; the owned items scatter back
-  this->GetOwnedRange(owned0, owned1);
-  const Long begin = sctl::omp_par::reduce(cnt.begin(), owned0) * dof;
-  SCTL_ASSERT_MSG(sctl::omp_par::reduce(cnt.begin() + owned0, owned1 - owned0) == g.SortedCount(),
-                  "PtTree::GetParticleData: the owned items do not match the group's sorted keys.");
-  g.ScatterReverse(out, raw.data() + begin, dof);
+  const auto& c = this->NodeCnt_(data_name);  // a Broadcast may have filled the ghost slots; the owned items scatter back
+  SCTL_ASSERT_MSG(c.owned == g.SortedCount(), "PtTree::GetParticleData: the owned items do not match the group's sorted keys.");
+  g.ScatterReverse(out, raw.data() + c.before * dof, dof);
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
 void PtTree<Real, DIM, DevVec, BaseTree>::GetParticleData(DevVec<Real>& data, const std::string& data_name) const {
   DataView<const Real, DevVec> raw;
-  sctl::Vector<Long> cnt;
-  const Long dof = particleDataDof(data_name, raw, cnt);
+  const Long dof = particleDataDof(data_name, raw);
   data.resize(groups_.find(pt_data_.find(data_name)->second.particle_name)->second.LocalCount() * dof);
-  scatterParticleData(data_name, raw, cnt, dof, thrust::raw_pointer_cast(data.data()));
+  scatterParticleData(data_name, raw, dof, thrust::raw_pointer_cast(data.data()));
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
 void PtTree<Real, DIM, DevVec, BaseTree>::GetParticleData(DataView<Real, DevVec> data, const std::string& data_name) const {
   DataView<const Real, DevVec> raw;
-  sctl::Vector<Long> cnt;
-  const Long dof = particleDataDof(data_name, raw, cnt);
+  const Long dof = particleDataDof(data_name, raw);
   SCTL_ASSERT_MSG(data.size() == groups_.find(pt_data_.find(data_name)->second.particle_name)->second.LocalCount() * dof, "PtTree::GetParticleData: data must hold dof * Nlocal values.");
-  scatterParticleData(data_name, raw, cnt, dof, data.data());
+  scatterParticleData(data_name, raw, dof, data.data());
 }
 
 template <class Real, Integer DIM, template <class...> class DevVec, class BaseTree>
 Long PtTree<Real, DIM, DevVec, BaseTree>::ParticleDataSize(const std::string& data_name) const {
   DataView<const Real, DevVec> raw;
-  sctl::Vector<Long> cnt;
-  const Long dof = particleDataDof(data_name, raw, cnt);
+  const Long dof = particleDataDof(data_name, raw);
   return groups_.find(pt_data_.find(data_name)->second.particle_name)->second.LocalCount() * dof;
 }
 
@@ -2893,30 +2983,24 @@ template <class Real, Integer DIM, template <class...> class DevVec, class BaseT
 void PtTree<Real, DIM, DevVec, BaseTree>::UpdateRefinement(DataView<const Real, DevVec> coord, Long M, bool balance21, sctl::Periodicity periodicity, Integer halo_size) {
   const Comm& comm = this->GetComm();
   const auto pol = detail::scratch_policy<DevVec, char>();
-  Long owned0 = 0, owned1 = 0;
-  this->GetOwnedRange(owned0, owned1);  // against the node list the payloads are still laid out on
   BaseTree::UpdateRefinement(coord, M, balance21, periodicity, halo_size);
   detail_ptTree::partitionCodes<DIM>(partition_codes_, this->GetPartitionMID());
 
   for (auto& kv : groups_) {  // payloads follow their keys' re-cut; per-node counts come from the particles
     const std::string& group = kv.first;
     kv.second.Repartition(&partition_codes_[comm.Rank()]);
-    sctl::ScratchBuf<Long> cnt_new_buf((Long)this->GetNodeMID().size());  // copied into each name's counts below
-    sctl::Vector<Long> cnt_new(cnt_new_buf.size(), cnt_new_buf.begin(), false);
-    nodeCounts(group, cnt_new);
+    const typename BaseTree::NodeCounts cnt_new = nodeCounts(group);
 
     std::vector<std::string> names;
     for (const auto& p : pt_data_) if (p.second.particle_name == group) names.push_back(p.first);
     for (const auto& name : names) {
       DevVec<char>& raw = this->NodeData_(name);
-      sctl::Vector<Long>& cnt = this->NodeCnt_(name);
+      auto& cnt = this->NodeCnt_(name);  // still as the payload is laid out against the old node list
       const Long w = pt_data_.at(name).dof * (Long)sizeof(Real);  // bytes per item
       // A Broadcast may have filled the ghost slots; the re-cut reads the owned stretch out of the
       // buffer where it lies and leaves `raw` holding only what it produced. The keys are globally
       // sorted, so their re-cut moves the payload the same way their block sizes do.
-      const Long begin = sctl::omp_par::reduce(cnt.begin(), owned0) * w;
-      const Long count = sctl::omp_par::reduce(cnt.begin() + owned0, owned1 - owned0) * w;
-      detail::partitionN(pol, raw, begin, count, kv.second.SortedCount() * w, comm,
+      detail::partitionN(pol, raw, cnt.before * w, cnt.owned * w, kv.second.SortedCount() * w, comm,
                          detail::PersistentBuffer<char, DevVec, detail::Buf::SwapOut>());
       cnt = cnt_new;
     }
