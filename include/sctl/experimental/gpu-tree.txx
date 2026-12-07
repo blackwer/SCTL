@@ -197,19 +197,6 @@ void sendCounts(sctl::Iterator<Long> scnt, const Vec& in, Long n, const DeviceSc
   for (Long r = 0; r < np; r++) scnt[r] = pos[r + 1] - pos[r];
 }
 
-// Route a sorted array to its owners: the counts of `sendCounts`, and the counts coming back; returns
-// the number of elements to be received.
-template <class T, template <class...> class DevVec, class Vec>
-Long splitCounts(sctl::Iterator<Long> scnt, sctl::Iterator<Long> rcnt, const Vec& in, Long n,
-                 const DeviceScratch<T, DevVec>& keys, const Comm& comm) {
-  const Long np = comm.Size();
-  sendCounts(scnt, in, n, keys, np);
-  comm.Alltoall(scnt, 1, rcnt, 1);
-  Long nrecv = 0;
-  for (Long r = 0; r < np; r++) nrecv += rcnt[r];
-  return nrecv;
-}
-
 /** Equivalence under `operator<`, for thrust's unique on the device path. */
 template <class T> struct EquivPred {
   SCTL_GPU_HD bool operator()(const T& a, const T& b) const { return !(a < b) && !(b < a); }
@@ -383,7 +370,8 @@ void exchange(const Policy& pol, const T* src, T* dst, const Counts& scnt, const
 // Tags of the tree's point-to-point messages that are received from any source: the largest tags MPI
 // guarantees, apart from SCTL's own, which count up from 0. Each exchange has its own, since a rank
 // that finishes one can start the next while a slower rank is still taking messages for the first.
-enum MsgTag : int { TAG_PARTICLES = 32767, TAG_CLOSURE_COUNTS = 32766, TAG_GHOST_COUNTS = 32765, TAG_PLAN_COUNTS = 32764 };
+enum MsgTag : int { TAG_PARTICLES = 32767, TAG_CLOSURE_COUNTS = 32766, TAG_GHOST_COUNTS = 32765, TAG_PLAN_COUNTS = 32764,
+                    TAG_SPLIT_COUNTS = 32763 };
 
 /**
  * Sends `scnt[r]` elements of `esz` bytes to each rank r, from blocks in rank order in `sbuf`, and receives
@@ -488,6 +476,16 @@ Long transposeCountsSparse(const Counts& scnt, Counts& rcnt, MsgTag tag, const C
   Long n = 0;
   for (Long r = 0; r < np; r++) n += rcnt[r];
   return n;
+}
+
+// Route a sorted array to its owners: the counts of `sendCounts`, and the counts coming back; returns
+// the number of elements to be received. Every caller gathers the splitters first, a collective no rank
+// leaves before all have left the previous call, so the calls can share one tag.
+template <class T, template <class...> class DevVec, class Vec>
+Long splitCounts(sctl::Iterator<Long> scnt, sctl::Iterator<Long> rcnt, const Vec& in, Long n,
+                 const DeviceScratch<T, DevVec>& keys, const Comm& comm) {
+  sendCounts(scnt, in, n, keys, comm.Size());
+  return transposeCountsSparse(scnt, rcnt, TAG_SPLIT_COUNTS, comm);
 }
 
 
