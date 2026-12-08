@@ -2816,6 +2816,15 @@ template <Integer DIM> struct NodeToCodeFunctor {
   SCTL_GPU_HD MortonCode<DIM> operator()(const Morton<DIM>& m) const { return m.mid; }
 };
 
+/**
+ * a - b. Not `thrust::minus`: CCCL marks that one copyable, so on sm_90+ CUB runs the transform as its
+ * bulk-copy kernel, whose fallback is a driver syscall. Launching it raises the context's per-thread
+ * stack limit to ~14.6 KB, which reserves ~4 GB on a large GPU for the rest of the process.
+ */
+struct Difference {
+  SCTL_GPU_HD Long operator()(Long a, Long b) const { return a - b; }
+};
+
 /** The partition as codes: `SortScatter`'s splitters. */
 template <Integer DIM> void partitionCodes(sctl::Vector<MortonCode<DIM>>& codes, const sctl::Vector<Morton<DIM>>& mins) {
   if (codes.Dim() != mins.Dim()) codes.ReInit(mins.Dim());
@@ -2841,7 +2850,7 @@ typename BaseTree::NodeCounts PtTree<Real, DIM, DevVec, BaseTree>::nodeCounts(co
   thrust::fill(pol, pos.begin() + Nn, pos.begin() + Nn + 1, Npt);
   typename BaseTree::NodeCounts c;
   c.dev.resize(Nn);
-  thrust::transform(pol, pos.begin() + 1, pos.begin() + Nn + 1, pos.begin(), c.dev.begin(), thrust::minus<Long>());
+  thrust::transform(pol, pos.begin() + 1, pos.begin() + Nn + 1, pos.begin(), c.dev.begin(), detail_ptTree::Difference{});
   c.owned = c.total = Npt;
   return c;
 }
