@@ -2817,9 +2817,12 @@ template <Integer DIM> struct NodeToCodeFunctor {
 };
 
 /**
- * a - b. Not `thrust::minus`: CCCL marks that one copyable, so on sm_90+ CUB runs the transform as its
- * bulk-copy kernel, whose fallback is a driver syscall. Launching it raises the context's per-thread
- * stack limit to ~14.6 KB, which reserves ~4 GB on a large GPU for the rest of the process.
+ * a - b. Deliberately not `thrust::minus`. With CCCL older than 3.2 on sm_120 (Blackwell workstation and
+ * consumer) GPUs, that functor makes CUB run this transform with its bulk-copy kernel, which contains a
+ * call into the CUDA driver. The driver can't tell how much stack that call needs, so launching the kernel
+ * raises the per-thread stack limit to about 14.6 KB for the rest of the process, tying up roughly 4 GiB of
+ * GPU memory. CUB doesn't recognise a functor of our own and uses its plain kernel instead. Fixed upstream
+ * in CCCL 3.2.0 (NVIDIA/cccl#6362); this can go once we require that.
  */
 struct Difference {
   SCTL_GPU_HD Long operator()(Long a, Long b) const { return a - b; }
