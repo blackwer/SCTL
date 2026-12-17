@@ -134,8 +134,8 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.cpp
 .SECONDARY: $(patsubst $(BINDIR)/%,$(OBJDIR)/%.o,$(TARGET_BIN))
 
 # GPU tree (opt-in)
-#   make gpu                                  # CUDA with CUDA-aware MPI
-#   make gpu GPU_BACKEND=HIP GPU_ARCH=gfx942  # AMD ROCm, single rank
+#   make gpu                                            # CUDA with CUDA-aware MPI
+#   make gpu GPU_BACKEND=HIP GPU_ARCH=gfx942            # AMD ROCm with GPU-aware MPI
 GPU_BACKEND ?= CUDA
 GPU_ARCH ?= native
 GPU_COMMON_FLAGS = -std=c++17 -O3 -DSCTL_MAX_DEPTH=20
@@ -151,11 +151,20 @@ GPU_BINDIR = $(BINDIR)
 else ifeq ($(GPU_BACKEND),HIP)
 HIPCC = hipcc
 ROCM_PATH ?= /opt/rocm
+GPU_MPI ?= 1
 # Keep OpenMP for SCTL's host loops and use rocThrust's default CPP host backend.
 HIPCCFLAGS = -x hip $(GPU_COMMON_FLAGS) --offload-arch=$(GPU_ARCH) -fopenmp
 GPU_COMPILE = $(HIPCC) $(HIPCCFLAGS)
 GPU_LIBS = -Wl,-rpath,$(ROCM_PATH)/lib -ldl
 GPU_BINDIR = $(BINDIR)/hip-$(GPU_ARCH)
+ifeq ($(GPU_MPI),1)
+MPICXX ?= mpicxx
+MPI_CXXFLAGS ?= $(shell $(MPICXX) --showme:compile)
+MPI_LIBS ?= $(shell $(MPICXX) --showme:link)
+GPU_COMPILE := $(GPU_COMPILE) -DSCTL_HAVE_MPI $(MPI_CXXFLAGS)
+GPU_LIBS := $(GPU_LIBS) $(MPI_LIBS)
+GPU_BINDIR := $(GPU_BINDIR)-mpi
+endif
 else
 $(error Unsupported GPU_BACKEND '$(GPU_BACKEND)'. Choose CUDA or HIP)
 endif
