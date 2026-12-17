@@ -133,26 +133,47 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.cpp
 # keep the objects, which the dependency files name
 .SECONDARY: $(patsubst $(BINDIR)/%,$(OBJDIR)/%.o,$(TARGET_BIN))
 
-# GPU tree: needs CUDA and a CUDA-aware MPI (not in `all`)
+# GPU tree (opt-in)
+#   make gpu                                  # CUDA with CUDA-aware MPI
+#   make gpu GPU_BACKEND=HIP GPU_ARCH=gfx942  # AMD ROCm, single rank
+GPU_BACKEND ?= CUDA
+GPU_ARCH ?= native
+GPU_COMMON_FLAGS = -std=c++17 -O3 -DSCTL_MAX_DEPTH=20
+
+ifeq ($(GPU_BACKEND),CUDA)
 NVCC = nvcc -ccbin mpicxx
-NVCCFLAGS = -x cu -std=c++17 -O3 -arch=native -rdc=true -Xcompiler "-fopenmp" \
-            -DSCTL_HAVE_MPI -DSCTL_MAX_DEPTH=20 -DTHRUST_HOST_SYSTEM=THRUST_HOST_SYSTEM_OMP
+NVCCFLAGS = -x cu $(GPU_COMMON_FLAGS) -arch=$(GPU_ARCH) -rdc=true -Xcompiler "-fopenmp" \
+            -DSCTL_HAVE_MPI -DTHRUST_HOST_SYSTEM=THRUST_HOST_SYSTEM_OMP
 NVCCLIBS = -ldl
+GPU_COMPILE = $(NVCC) $(NVCCFLAGS)
+GPU_LIBS = $(NVCCLIBS)
+GPU_BINDIR = $(BINDIR)
+else ifeq ($(GPU_BACKEND),HIP)
+HIPCC = hipcc
+ROCM_PATH ?= /opt/rocm
+# Keep OpenMP for SCTL's host loops and use rocThrust's default CPP host backend.
+HIPCCFLAGS = -x hip $(GPU_COMMON_FLAGS) --offload-arch=$(GPU_ARCH) -fopenmp
+GPU_COMPILE = $(HIPCC) $(HIPCCFLAGS)
+GPU_LIBS = -Wl,-rpath,$(ROCM_PATH)/lib -ldl
+GPU_BINDIR = $(BINDIR)/hip-$(GPU_ARCH)
+else
+$(error Unsupported GPU_BACKEND '$(GPU_BACKEND)'. Choose CUDA or HIP)
+endif
 
 GPU_BIN = \
-       $(BINDIR)/test-device-scratch \
-       $(BINDIR)/test-gpu-tree \
-       $(BINDIR)/test-gpu-sort-scatter \
-       $(BINDIR)/example-gpu-tree
+       $(GPU_BINDIR)/test-device-scratch \
+       $(GPU_BINDIR)/test-gpu-tree \
+       $(GPU_BINDIR)/test-gpu-sort-scatter \
+       $(GPU_BINDIR)/example-gpu-tree
 
 gpu: $(GPU_BIN)
 
 GPU_DEPS = $(wildcard $(INCDIR)/*.hpp $(INCDIR)/sctl/*.hpp $(INCDIR)/sctl/*.txx \
                       $(INCDIR)/sctl/experimental/*.hpp $(INCDIR)/sctl/experimental/*.txx)
 
-$(BINDIR)/%: $(SRCDIR)/%.cu $(GPU_DEPS)
+$(GPU_BINDIR)/%: $(SRCDIR)/%.cu $(GPU_DEPS) Makefile
 	-@$(MKDIRS) $(dir $@)
-	$(NVCC) $(NVCCFLAGS) -I$(INCDIR) $< $(NVCCLIBS) -o $@
+	$(GPU_COMPILE) -I$(INCDIR) $< $(GPU_LIBS) -o $@
 
 test: $(TARGET_BIN)
 	./$(BINDIR)/test

@@ -21,16 +21,15 @@
 #include <thrust/sort.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
+#include <thrust/transform_reduce.h>
 #include <thrust/unique.h>
 #include <thrust/execution_policy.h>
 #include <thrust/fill.h>
 #include <thrust/functional.h>
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__HIPCC__)
+#include <thrust/system/hip/execution_policy.h>
+#elif defined(__CUDACC__)
 #include <thrust/system/cuda/execution_policy.h>
-#endif
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-#include <thrust/iterator/transform_iterator.h>
-
 #include <cub/device/device_memcpy.cuh>
 #endif
 
@@ -66,8 +65,14 @@ using sctl::MAX_DEPTH;
 
 namespace detail {
 
+#if defined(__HIPCC__)
+namespace thrust_backend = thrust::hip;
+#elif defined(__CUDACC__)
+namespace thrust_backend = thrust::cuda;
+#endif
+
 // Execution policy for thrust calls on backend memory, with temporaries drawn from the scratch
-// pool (thrust/cub otherwise cudaMalloc's them per call, which costs more than the work).
+// pool to avoid per-call device allocations.
 // `par_nosync`: the algorithms only enqueue, so consecutive launches pipeline instead of each
 // waiting on its predecessor. Host readbacks stay correct because copies to host memory are
 // stream-ordered; MPI is not, so a `DeviceSynchronize` precedes each MPI call on a device buffer.
@@ -75,7 +80,7 @@ template <template <class...> class DevVec, class T> auto scratch_policy() {
 #if defined(__CUDACC__) || defined(__HIPCC__)
   if constexpr (is_device_vector_v<DevVec<T>>) {
     static DeviceScratchAllocator<DevVec> alloc;
-    return thrust::cuda::par_nosync(alloc);
+    return thrust_backend::par_nosync(alloc);
   } else
 #endif
   {

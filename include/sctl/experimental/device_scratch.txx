@@ -50,7 +50,7 @@ inline bool HostRegister(void* p, std::size_t bytes) {
 /** Undo `HostRegister`. Runs at exit, where the runtime may already be gone, so the result is of no use. */
 inline void HostUnregister(void* p) {
 #if defined(__HIPCC__)
-  hipHostUnregister(p);
+  [[maybe_unused]] const auto status = hipHostUnregister(p);
 #elif defined(__CUDACC__)
   cudaHostUnregister(p);
 #else
@@ -125,7 +125,10 @@ inline void RetainPoolBlocks() {
 #if defined(__HIPCC__)
   hipMemPool_t pool;
   if (hipGetDevice(&device) != hipSuccess || hipDeviceGetDefaultMemPool(&pool, device) != hipSuccess) return;
-  if (hipMemPoolGetAttribute(pool, hipMemPoolAttrReleaseThreshold, &threshold) == hipSuccess && threshold == 0) hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold, &keep_all);
+  if (hipMemPoolGetAttribute(pool, hipMemPoolAttrReleaseThreshold, &threshold) == hipSuccess && threshold == 0) {
+    const auto status = hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold, &keep_all);
+    if (status != hipSuccess) SCTL_WARN("hipMemPoolSetAttribute failed: " << hipGetErrorString(status));
+  }
 #elif defined(__CUDACC__)
   cudaMemPool_t pool;
   if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetDefaultMemPool(&pool, device) != cudaSuccess) return;
@@ -164,7 +167,8 @@ inline void* DeviceMalloc(std::size_t bytes) {
 /** Release memory from `DeviceMalloc`, ordered on the null stream; unlike a plain free this does not wait for the device. */
 inline void DeviceFree(void* p) {
 #if defined(__HIPCC__)
-  hipFreeAsync(p, nullptr);
+  const auto status = hipFreeAsync(p, nullptr);
+  if (status != hipSuccess) SCTL_WARN("hipFreeAsync failed: " << hipGetErrorString(status));
 #elif defined(__CUDACC__)
   cudaFreeAsync(p, nullptr);
 #else
@@ -175,7 +179,8 @@ inline void DeviceFree(void* p) {
 /** Wait for the device to finish what it has been given. */
 inline void DeviceSynchronize() {
 #if defined(__HIPCC__)
-  hipDeviceSynchronize();
+  const auto status = hipDeviceSynchronize();
+  SCTL_ASSERT_MSG(status == hipSuccess, "hipDeviceSynchronize failed: " << hipGetErrorString(status));
 #elif defined(__CUDACC__)
   cudaDeviceSynchronize();
 #endif
