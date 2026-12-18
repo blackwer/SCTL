@@ -15,6 +15,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/reduce.h>
 #include <thrust/remove.h>
 #include <thrust/scan.h>
 #include <thrust/binary_search.h>
@@ -27,6 +28,7 @@
 #include <thrust/fill.h>
 #include <thrust/functional.h>
 #if defined(__HIPCC__)
+#include <hipcub/device/device_memcpy.hpp>
 #include <thrust/system/hip/execution_policy.h>
 #elif defined(__CUDACC__)
 #include <thrust/system/cuda/execution_policy.h>
@@ -2431,31 +2433,45 @@ struct BlockBytes {
 
 /**
  * Copy `nb` variable-length blocks: `dst[dstoff[i]*w + j] = src[srcoff[i]*w + j]` for `j < len[i]*w`.
- * A scatter rather than a gather, so destination elements no block covers are left alone.
+ * `nitems` is the sum of the block lengths. Destination elements no block covers are left alone.
  *
  * The bounds are in backend memory. Naming each element's source and destination outright would
  * instead cost an eight-byte pair for every element moved, which is many times the traffic of the
- * copy it is arranging. Under CUDA, cub's batched memcpy spreads the blocks' bytes over the device;
- * elsewhere one thread copies each block.
+ * copy it is arranging. CUB and hipCUB spread the blocks' bytes over the device with a batched memcpy.
  */
 template <template <class...> class DevVec, class Policy, class T>
-void blockCopy(const Policy& pol, T* dst, const T* src, const Long* srcoff, const Long* dstoff, const Long* len, Long nb, Long w) {
-  if (nb <= 0) return;
+void blockCopy(const Policy& pol, T* dst, const T* src, const Long* srcoff, const Long* dstoff, const Long* len, Long nb, Long w, Long nitems) {
+  if (nb <= 0 || nitems == 0) return;
   if constexpr (!detail::is_device_vector_v<DevVec<char>>) {
     sctl::omp_par::parallel_for(nb, [&](const Long i) { std::memcpy(dst + dstoff[i] * w, src + srcoff[i] * w, len[i] * w * sizeof(T)); }, false, nb > 256);
     return;
   }
-#if defined(__CUDACC__) && !defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
   const thrust::counting_iterator<Long> blocks(0);
   const auto from = thrust::make_transform_iterator(blocks, BlockPtr<const T>{src, srcoff, w});
   const auto to = thrust::make_transform_iterator(blocks, BlockPtr<T>{dst, dstoff, w});
-  const auto bytes = thrust::make_transform_iterator(blocks, BlockBytes{len, w * (Long)sizeof(T)});
-  std::size_t tmp_bytes = 0;
-  SCTL_ASSERT(cub::DeviceMemcpy::Batched(nullptr, tmp_bytes, from, to, bytes, nb) == cudaSuccess);
-  DeviceScratch<char, DevVec> tmp(std::max<std::size_t>(tmp_bytes, 1));  // a null buffer would mean a size query
-  SCTL_ASSERT(cub::DeviceMemcpy::Batched(thrust::raw_pointer_cast(tmp.data()), tmp_bytes, from, to, bytes, nb) == cudaSuccess);
-  (void)pol;
+  const Long item_bytes = w * (Long)sizeof(T);
+  const auto bytes = thrust::make_transform_iterator(blocks, BlockBytes{len, item_bytes});
+#if defined(__HIPCC__)
+  using DeviceMemcpy = hipcub::DeviceMemcpy;
+  constexpr auto success = hipSuccess;
+  // rocPRIM uses 32-bit counts and per-block byte sizes. Only large batches need a device reduction.
+  constexpr Long limit = std::numeric_limits<std::uint32_t>::max();
+  const bool fits = nb <= limit && (nitems * item_bytes <= limit ||
+                                    thrust::reduce(pol, bytes, bytes + nb, Long(0), thrust::maximum<Long>()) <= limit);
 #else
+  using DeviceMemcpy = cub::DeviceMemcpy;
+  constexpr auto success = cudaSuccess;
+  constexpr bool fits = true;
+#endif
+  if (fits) {
+    std::size_t tmp_bytes = 0;
+    SCTL_ASSERT(DeviceMemcpy::Batched(nullptr, tmp_bytes, from, to, bytes, nb) == success);
+    DeviceScratch<char, DevVec> tmp(std::max<std::size_t>(tmp_bytes, 1));  // a null buffer would mean a size query
+    SCTL_ASSERT(DeviceMemcpy::Batched(thrust::raw_pointer_cast(tmp.data()), tmp_bytes, from, to, bytes, nb) == success);
+    return;
+  }
+#endif
   // A byte at a time would leave most of the memory path idle, so regroup the copy into words
   // where the widths and both bases allow it. Callers pass byte buffers, hence `sizeof(T) == 1`.
   using Word = std::uint64_t;
@@ -2468,14 +2484,12 @@ void blockCopy(const Policy& pol, T* dst, const T* src, const Long* srcoff, cons
     }
   }
   thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), nb, BlockCopyFunctor<T>{src, dst, srcoff, dstoff, len, w});
-#endif
 }
 
 /**
- * The received blocks, sorted by the node they belong to (`key`, with `perm` each one's place among the
- * received blocks): the first of each run adds the whole run into its node's block, so a node several
- * ranks sent is written by one thread. `dst[dsp[key]*w + j] += src[rddsp[perm]*w + j]` for `j < cnt[key]*w`.
- * A block sent empty adds nothing, and neither does a node this rank does not hold.
+ * The received blocks are sorted by node (`key`), with `perm` giving each block's original position.
+ * Only the first block of a run handles that node. Its threads own disjoint coefficients and each
+ * visits the contributing blocks in order, skipping empty ones.
  */
 template <class T> struct RunAddFunctor {
   const Long* key;
@@ -2488,15 +2502,20 @@ template <class T> struct RunAddFunctor {
   T* dst;
   Long n;
   Long w;
-  SCTL_GPU_HD void operator()(Long k) const {
+  int log_stride;
+  SCTL_GPU_HD void operator()(Long i) const {
+    const Long k = i >> log_stride;
     const Long node = key[k];
     if ((k && key[k - 1] == node) || node < 0) return;
-    T* const d = dst + dsp[node] * w;
+    const Long stride = Long(1) << log_stride;
+    const Long first = i & (stride - 1);
     const Long len = cnt[node] * w;
+    if (first >= len) return;
+    T* const d = dst + dsp[node] * w;
     for (Long q = k; q < n && key[q] == node; q++) {
       if (!rdcnt[perm[q]]) continue;
       const T* const s = src + rddsp[perm[q]] * w;
-      for (Long j = 0; j < len; j++) d[j] += s[j];
+      for (Long j = first; j < len; j += stride) d[j] += s[j];
     }
   }
 };
@@ -2627,7 +2646,7 @@ void exchangeBlocks(const Policy& pol, const Comm& comm, const Plan& plan, const
   detail::deviceToHost(back_d.data(), np + 1, tot.begin());
   DeviceScratch<char, DevVec> sbuf(tot[np] * w);
   blockCopy<DevVec>(pol, thrust::raw_pointer_cast(sbuf.data()), thrust::raw_pointer_cast(data.data()), thrust::raw_pointer_cast(soff.data()),
-                    thrust::raw_pointer_cast(sddsp.data()), thrust::raw_pointer_cast(sdcnt.data()), Ns, w);
+                    thrust::raw_pointer_cast(sddsp.data()), thrust::raw_pointer_cast(sdcnt.data()), Ns, w, tot[np]);
   detail::exchange<DevVec>(pol, (const Long*)thrust::raw_pointer_cast(sdcnt.data()), thrust::raw_pointer_cast(rdcnt.data()), plan.scnt, plan.rcnt, Long(1), comm);
 
   detail::scanOffsets<DevVec>(pol, thrust::raw_pointer_cast(rdcnt.data()), thrust::raw_pointer_cast(rddsp.data()), Nr);
@@ -2680,7 +2699,7 @@ void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
         // differs, and the ghosts hold no items besides the ones arriving.
         if (!differs && nrecv == c.total - c.owned) {
           thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::GatherOffsets{rp, dp, tp});
-          detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(data.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w);
+          detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(data.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w, nrecv);
           return;
         }
         // Rebuild the array: only my own nodes keep what they held, every ghost comes from its owner. A
@@ -2693,7 +2712,7 @@ void GPUTree<Real, DIM, DevVec>::Broadcast(const std::string& name) {
         detail::resizeDiscard(out, (c.owned + nrecv) * w);
         thrust::copy(pol, data.begin() + c.before * w, data.begin() + (c.before + c.owned) * w, out.begin() + before * w);
         thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::GatherOffsets{rp, dp, tp});
-        detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(out.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w);
+        detail_bcast::blockCopy<DevVec>(pol, thrust::raw_pointer_cast(out.data()), rbuf, rddsp, (const Long*)tp, rdcnt, Nr, w, nrecv);
         data.swap(out);
         c.before = before;
         c.total = c.owned + nrecv;
@@ -2739,17 +2758,24 @@ void GPUTree<Real, DIM, DevVec>::ReduceBroadcast(const std::string& name) {
         [&pol, cp, rp](Long Nr, const Long* rdcnt, Long* bad) {
           thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::ReduceMismatch{rdcnt, rp, cp, bad});
         },
-        [&pol, &data, &dsp, cp, rp, dof](Long Nr, const Long* rdcnt, const Long* rddsp, const char* rbuf, sctl::ConstIterator<Long>, Long bad) {
+        [&pol, &data, &dsp, cp, rp, dof, np](Long Nr, const Long* rdcnt, const Long* rddsp, const char* rbuf, sctl::ConstIterator<Long> ritems, Long bad) {
           SCTL_ASSERT_MSG(!bad, "GPUTree::ReduceBroadcast: a received node is not held here, or its item count differs from the sender's");
+          if (!ritems[np]) return;
           // Several ranks can send the same shared ancestor, so the blocks are grouped by node first.
           DeviceScratch<Long, DevVec> key(Nr), perm(Nr);
           using It = detail::ScratchIterator<Long, DevVec>;
           thrust::copy(pol, It(const_cast<Long*>(rp)), It(const_cast<Long*>(rp)) + Nr, key.begin());
           thrust::sequence(pol, perm.begin(), perm.end(), Long(0));
           detail::local_sort_by_key(pol, key, perm, Nr);
-          thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr, detail_bcast::RunAddFunctor<ValueType>{
+          // On the GPU round the average number of coefficients per block down to a power of two
+          // so adjacent threads add adjacent coefficients. The host keeps one worker per block.
+          int log_stride = 0;
+          if constexpr (detail::is_device_vector_v<DevVec<ValueType>>) {
+            for (Long avg = ritems[np] * dof / Nr; avg > 1; avg >>= 1) ++log_stride;
+          }
+          thrust::for_each_n(pol, thrust::counting_iterator<Long>(0), Nr << log_stride, detail_bcast::RunAddFunctor<ValueType>{
               thrust::raw_pointer_cast(key.data()), thrust::raw_pointer_cast(perm.data()), rdcnt, rddsp, cp, thrust::raw_pointer_cast(dsp.data()),
-              (const ValueType*)rbuf, (ValueType*)thrust::raw_pointer_cast(data.data()), Nr, dof});
+              (const ValueType*)rbuf, (ValueType*)thrust::raw_pointer_cast(data.data()), Nr, dof, log_stride});
         });
   }
   Broadcast(name);
