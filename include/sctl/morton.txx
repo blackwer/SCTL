@@ -14,8 +14,8 @@
 #include <cstdint>  // for uint8_t, uint64_t
 #include <string>   // for to_string in the depth precondition report
 
-// libstdc++ marks std::count{l,r}_zero as __host__-only constexpr, so the C++20 path is host-only;
-// nvcc/hipcc keep using the GCC builtins, which work in both host and device code.
+// libstdc++ marks std::count{l,r}_zero as host-only. Use CUDA intrinsics on NVIDIA
+// devices and compiler builtins for HIP and the remaining host paths.
 #if __cplusplus >= 202002L && !defined(__CUDACC__) && !defined(__HIPCC__)
 #define SCTL_MORTON_CODE_USE_STD_BITOPS 1
 #include <bit>  // for std::countl_zero, std::countr_zero
@@ -32,7 +32,7 @@ namespace detail {
 SCTL_GPU_HD inline int clzll(std::uint64_t x) {
 #ifdef SCTL_MORTON_CODE_USE_STD_BITOPS
   return std::countl_zero(x);
-#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__CUDA_ARCH__)
   return __clzll(static_cast<long long>(x));
 #else
   return __builtin_clzll(x);
@@ -42,7 +42,7 @@ SCTL_GPU_HD inline int clzll(std::uint64_t x) {
 SCTL_GPU_HD inline int ctzll(std::uint64_t x) {
 #ifdef SCTL_MORTON_CODE_USE_STD_BITOPS
   return std::countr_zero(x);
-#elif defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__CUDA_ARCH__)
   return __ffsll(static_cast<long long>(x)) - 1;
 #else
   return __builtin_ctzll(x);
@@ -292,9 +292,16 @@ namespace morton_detail {
 }
 }  // namespace morton_detail
 
+// HIP's <cassert> can resolve to the host-only __assert_fail in device code.
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(NDEBUG)
+#define SCTL_MORTON_DEVICE_ASSERT(cond) ((cond) ? (void)0 : __builtin_trap())
+#else
+#define SCTL_MORTON_DEVICE_ASSERT(cond) assert(cond)
+#endif
+
 template <Integer DIM> SCTL_GPU_HD Morton<DIM>::Morton(MortonCode<DIM> mid_, uint8_t depth_) : mid(mid_), depth(depth_) {
-#if defined(__CUDA_ARCH__)  // SCTL_ASSERT reaches std::cerr/abort, neither callable on the device; assert traps the kernel
-  assert(depth_ <= MAX_DEPTH || depth_ == INVALID_DEPTH);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  SCTL_MORTON_DEVICE_ASSERT(depth_ <= MAX_DEPTH || depth_ == INVALID_DEPTH);
 #else
   if (__builtin_expect(!(depth_ <= MAX_DEPTH || depth_ == INVALID_DEPTH), 0)) morton_detail::BadDepth((int)depth_);
 #endif
@@ -360,11 +367,9 @@ template <Integer DIM> SCTL_GPU_HD Integer Morton<DIM>::Path2Node() const {
 }
 
 template <Integer DIM> SCTL_GPU_HD HDArray<Morton<DIM>, (1 << DIM)> Morton<DIM>::Children() const {
-  // SCTL_ASSERT_MSG is not compiled out, and inlining a stream and an abort into a routine the tree
-  // build calls per node costs more than the check is worth once a build is known to hold to the
-  // precondition. `assert` on both sides, so NDEBUG governs it as it does the device check.
-#if defined(__CUDA_ARCH__)
-  assert(depth < MAX_DEPTH);
+  // Keep this per-node check out of release builds on both host and device.
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  SCTL_MORTON_DEVICE_ASSERT(depth < MAX_DEPTH);
 #elif !defined(NDEBUG)
   SCTL_ASSERT_MSG(depth < MAX_DEPTH, "Morton::Children: a MAX_DEPTH node has no children");
 #endif
@@ -379,6 +384,8 @@ template <Integer DIM> SCTL_GPU_HD HDArray<Morton<DIM>, (1 << DIM)> Morton<DIM>:
   }
   return out;
 }
+
+#undef SCTL_MORTON_DEVICE_ASSERT
 
 // Per-axis offsets for a fixed neighbor `idx`, unrolled over `d`: j = (idx/3^d) mod 3 - 1 is constant,
 // so j==0 axes drop their bounds checks; with DYN==false `is_periodic(PER,d)` folds too (else runtime).

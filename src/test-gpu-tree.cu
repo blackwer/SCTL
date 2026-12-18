@@ -242,6 +242,7 @@ template <class Real, Integer DIM, template <class...> class DevVec> Long test_v
     // values alone, may be compared between the two directly.
     constexpr Long dof = 3;
     const auto node_cnt = [](const NodeT& m) -> Long {
+      if (m.Depth() == 0) return 4097;  // every rank contributes to a long block with an uneven tail
       return 1 + (Long)((m.mid.GetIntKey() >> 7) % 3);  // 1, 2 or 3 items on this node
     };
     const auto node_val = [](const NodeT& m, Long item, Long k) {
